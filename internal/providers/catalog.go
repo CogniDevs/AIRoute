@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -188,16 +189,23 @@ var defaultProviders = []domain.Provider{
 
 // Manager handles in-memory and persisted user providers.
 type Manager struct {
-	mu        sync.RWMutex
-	providers []domain.Provider
-	cfgPath   string
+	mu         sync.RWMutex
+	providers  []domain.Provider
+	deletedIDs map[string]bool
+	cfgPath    string
+}
+
+type persistedCatalog struct {
+	Providers  []domain.Provider `json:"providers"`
+	DeletedIDs []string          `json:"deleted_ids,omitempty"`
 }
 
 // NewManager creates a provider manager, restoring custom additions and edits from disk.
 func NewManager() *Manager {
 	m := &Manager{
-		providers: append([]domain.Provider(nil), defaultProviders...),
-		cfgPath:   getConfigFilePath(),
+		providers:  append([]domain.Provider(nil), defaultProviders...),
+		deletedIDs: make(map[string]bool),
+		cfgPath:    getConfigFilePath(),
 	}
 	m.loadPersisted()
 	return m
@@ -241,6 +249,7 @@ func (m *Manager) Add(p domain.Provider) error {
 		p.IsCustom = true
 		m.providers = append(m.providers, p)
 	}
+	delete(m.deletedIDs, p.ID)
 
 	return m.savePersistedLocked()
 }
@@ -264,18 +273,18 @@ func (m *Manager) Toggle(id string, enabled bool) error {
 	return fmt.Errorf("provider %s not found", id)
 }
 
-// Remove deletes a provider by ID (or disables if default).
+// Remove permanently deletes a provider by ID (both custom and default).
 func (m *Manager) Remove(id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	for i, p := range m.providers {
 		if p.ID == id {
-			if p.IsCustom {
-				m.providers = append(m.providers[:i], m.providers[i+1:]...)
-			} else {
-				m.providers[i].Enabled = false
+			m.providers = append(m.providers[:i], m.providers[i+1:]...)
+			if m.deletedIDs == nil {
+				m.deletedIDs = make(map[string]bool)
 			}
+			m.deletedIDs[id] = true
 			return m.savePersistedLocked()
 		}
 	}
@@ -288,6 +297,7 @@ func (m *Manager) Reset() error {
 	defer m.mu.Unlock()
 
 	m.providers = append([]domain.Provider(nil), defaultProviders...)
+	m.deletedIDs = make(map[string]bool)
 	_ = os.Remove(m.cfgPath)
 	return nil
 }
@@ -337,6 +347,10 @@ func (m *Manager) SyncOnlineCatalog() (int, error) {
 
 		genID := strings.ToLower(regexp.MustCompile(`[^a-zA-Z0-9]+`).ReplaceAllString(rawName, "-"))
 		genID = strings.Trim(genID, "-")
+
+		if m.deletedIDs[genID] {
+			continue
+		}
 
 		// Check if exists
 		foundIdx := -1
@@ -398,26 +412,63 @@ func (m *Manager) loadPersisted() {
 	if err != nil {
 		return
 	}
-	var loaded []domain.Provider
-	if err := json.Unmarshal(data, &loaded); err == nil && len(loaded) > 0 {
-		byId := make(map[string]int)
-		for i, p := range m.providers {
-			byId[p.ID] = i
-		}
 
-		for _, p := range loaded {
-			if idx, found := byId[p.ID]; found {
-				m.providers[idx] = p
-			} else {
-				p.IsCustom = true
-				m.providers = append(m.providers, p)
+	if m.deletedIDs == nil {
+		m.deletedIDs = make(map[string]bool)
+	}
+
+	var loaded []domain.Provider
+	var catalog persistedCatalog
+	if err := json.Unmarshal(data, &catalog); err == nil {
+		loaded = catalog.Providers
+		for _, id := range catalog.DeletedIDs {
+			if id != "" {
+				m.deletedIDs[id] = true
 			}
 		}
+	} else if err := json.Unmarshal(data, &loaded); err != nil {
+		return
 	}
+
+	filtered := make([]domain.Provider, 0, len(m.providers))
+	byID := make(map[string]int, len(m.providers))
+	for _, p := range m.providers {
+		if m.deletedIDs[p.ID] {
+			continue
+		}
+		byID[p.ID] = len(filtered)
+		filtered = append(filtered, p)
+	}
+
+	for _, p := range loaded {
+		if m.deletedIDs[p.ID] {
+			continue
+		}
+		if idx, found := byID[p.ID]; found {
+			filtered[idx] = p
+		} else {
+			p.IsCustom = true
+			byID[p.ID] = len(filtered)
+			filtered = append(filtered, p)
+		}
+	}
+	m.providers = filtered
 }
 
 func (m *Manager) savePersistedLocked() error {
-	data, err := json.MarshalIndent(m.providers, "", "  ")
+	deleted := make([]string, 0, len(m.deletedIDs))
+	for id, isDeleted := range m.deletedIDs {
+		if isDeleted {
+			deleted = append(deleted, id)
+		}
+	}
+	sort.Strings(deleted)
+
+	payload := persistedCatalog{
+		Providers:  m.providers,
+		DeletedIDs: deleted,
+	}
+	data, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		return err
 	}

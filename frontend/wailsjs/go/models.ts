@@ -57,6 +57,7 @@ export namespace domain {
 	    provider_name: string;
 	    ip: string;
 	    latency_ms: number;
+	    error?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new ServiceRoute(source);
@@ -70,6 +71,7 @@ export namespace domain {
 	        this.provider_name = source["provider_name"];
 	        this.ip = source["ip"];
 	        this.latency_ms = source["latency_ms"];
+	        this.error = source["error"];
 	    }
 	}
 	export class RouteState {
@@ -88,6 +90,7 @@ export namespace domain {
 	    hosts_path: string;
 	    proxy_running: boolean;
 	    proxy_addr: string;
+	    failed_targets?: Record<string, string>;
 	
 	    static createFrom(source: any = {}) {
 	        return new RouteState(source);
@@ -109,6 +112,7 @@ export namespace domain {
 	        this.hosts_path = source["hosts_path"];
 	        this.proxy_running = source["proxy_running"];
 	        this.proxy_addr = source["proxy_addr"];
+	        this.failed_targets = source["failed_targets"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {

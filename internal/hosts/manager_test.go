@@ -236,3 +236,74 @@ func TestHostsManager_ParseLegacyAndMultiLines(t *testing.T) {
 		t.Errorf("gemini mismatch: %+v", g)
 	}
 }
+
+func TestHostsManager_ProviderIDRoundTrip(t *testing.T) {
+	hostsFile := filepath.Join(t.TempDir(), "hosts")
+	if err := os.WriteFile(hostsFile, []byte("127.0.0.1 localhost\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	mgr := &Manager{hostsPath: hostsFile}
+
+	routes := map[domain.ServiceTarget]domain.ServiceRoute{
+		domain.TargetGemini: {Target: domain.TargetGemini, Enabled: true, ProviderID: "magicdns", ProviderName: "MagicDNS Europe Pool", IP: "45.83.27.65", LatencyMs: 42},
+		domain.TargetClaude: {Target: domain.TargetClaude, Enabled: true, ProviderID: "auto", ProviderName: "GeoHide", IP: "31.25.239.132", LatencyMs: 45},
+		domain.TargetGrok:   {Target: domain.TargetGrok, Enabled: true, ProviderID: "", ProviderName: "Plain", IP: "1.1.1.1"},
+		domain.TargetCursor: {Target: domain.TargetCursor, Enabled: true, ProviderID: "zapret", ProviderName: "Zapret DNS", IP: "5.129.221.64"},
+	}
+	if err := mgr.ApplyServiceRoutes(routes); err != nil {
+		t.Fatalf("ApplyServiceRoutes failed: %v", err)
+	}
+
+	data, _ := os.ReadFile(hostsFile)
+	content := string(data)
+	for _, want := range []string{
+		"# [gemini] Provider: MagicDNS Europe Pool | ID: magicdns | IP: 45.83.27.65 | Latency: 42ms",
+		"# [claude] Provider: GeoHide | IP: 31.25.239.132 | Latency: 45ms",
+		"# [grok] Provider: Plain | IP: 1.1.1.1\n",
+		"# [cursor] Provider: Zapret DNS | ID: zapret | IP: 5.129.221.64\n",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("missing metadata comment %q in:\n%s", want, content)
+		}
+	}
+
+	_, parsed, patched, _ := mgr.GetActiveRoutes()
+	if patched != 4 {
+		t.Fatalf("expected 4 patched routes, got %d", patched)
+	}
+	cases := map[domain.ServiceTarget]struct {
+		id, name, ip string
+		lat          int64
+	}{
+		domain.TargetGemini: {"magicdns", "MagicDNS Europe Pool", "45.83.27.65", 42},
+		domain.TargetClaude: {"auto", "GeoHide", "31.25.239.132", 45},
+		domain.TargetGrok:   {"auto", "Plain", "1.1.1.1", 0},
+		domain.TargetCursor: {"zapret", "Zapret DNS", "5.129.221.64", 0},
+	}
+	for tgt, want := range cases {
+		got := parsed[tgt]
+		if !got.Enabled || got.ProviderID != want.id || got.ProviderName != want.name || got.IP != want.ip || got.LatencyMs != want.lat {
+			t.Errorf("%s mismatch: got %+v, want %+v", tgt, got, want)
+		}
+	}
+}
+
+func TestHostsManager_LegacyCommentWithoutIDFallsBackToAuto(t *testing.T) {
+	hostsFile := filepath.Join(t.TempDir(), "hosts")
+	content := SectionStartMarker + " ===\n" +
+		"# [claude] Provider: Legacy DNS | IP: 8.8.4.4 | Latency: 11ms\n" +
+		"8.8.4.4          claude.ai\n" +
+		SectionEndMarker + "\n"
+	if err := os.WriteFile(hostsFile, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+	mgr := &Manager{hostsPath: hostsFile}
+	_, routes, patched, _ := mgr.GetActiveRoutes()
+	if patched != 1 {
+		t.Fatalf("patched=%d", patched)
+	}
+	c := routes[domain.TargetClaude]
+	if c.ProviderID != "auto" || c.ProviderName != "Legacy DNS" || c.IP != "8.8.4.4" || c.LatencyMs != 11 {
+		t.Errorf("legacy claude mismatch: %+v", c)
+	}
+}

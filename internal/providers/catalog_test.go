@@ -1,6 +1,8 @@
 package providers
 
 import (
+	"encoding/json"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -88,5 +90,121 @@ func TestDefaultProviders_Pereval(t *testing.T) {
 	}
 	if len(p.Gateways) != 8 {
 		t.Errorf("expected 8 gateways for pereval, got %d", len(p.Gateways))
+	}
+}
+
+func newTestManager(cfgFile string) *Manager {
+	m := &Manager{
+		providers:  append([]domain.Provider(nil), defaultProviders...),
+		deletedIDs: make(map[string]bool),
+		cfgPath:    cfgFile,
+	}
+	m.loadPersisted()
+	return m
+}
+
+func TestProvidersManager_PermanentRemoveAndReset(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgFile := filepath.Join(tmpDir, "custom_providers.json")
+
+	mgr := newTestManager(cfgFile)
+	defaultCount := len(defaultProviders)
+
+	customP := domain.Provider{
+		ID:       "custom-dns-test",
+		Name:     "My Private DoH",
+		Kind:     domain.KindDoH,
+		Endpoint: "https://my.dns.example/dns-query",
+		Enabled:  true,
+	}
+	if err := mgr.Add(customP); err != nil {
+		t.Fatalf("Add failed: %v", err)
+	}
+
+	// Remove both a custom provider and a built-in default provider ("zapret").
+	if err := mgr.Remove("custom-dns-test"); err != nil {
+		t.Fatalf("Remove custom failed: %v", err)
+	}
+	if err := mgr.Remove("zapret"); err != nil {
+		t.Fatalf("Remove default failed: %v", err)
+	}
+
+	if _, ok := mgr.GetByID("custom-dns-test"); ok {
+		t.Fatal("expected custom-dns-test to be removed")
+	}
+	if _, ok := mgr.GetByID("zapret"); ok {
+		t.Fatal("expected zapret to be removed")
+	}
+	if got := len(mgr.GetAll()); got != defaultCount-1 {
+		t.Fatalf("expected %d providers after removals, got %d", defaultCount-1, got)
+	}
+
+	// Reload from disk and verify both remain removed.
+	reloaded := newTestManager(cfgFile)
+	if _, ok := reloaded.GetByID("custom-dns-test"); ok {
+		t.Fatal("expected custom-dns-test to stay removed after reload")
+	}
+	if _, ok := reloaded.GetByID("zapret"); ok {
+		t.Fatal("expected zapret to stay removed after reload")
+	}
+	if got := len(reloaded.GetAll()); got != defaultCount-1 {
+		t.Fatalf("expected %d providers after reload, got %d", defaultCount-1, got)
+	}
+	if !reloaded.deletedIDs["zapret"] || !reloaded.deletedIDs["custom-dns-test"] {
+		t.Fatalf("expected deletedIDs to be restored on reload, got %+v", reloaded.deletedIDs)
+	}
+
+	// Reset restores defaults, clears deletedIDs, and removes cfgPath.
+	if err := reloaded.Reset(); err != nil {
+		t.Fatalf("Reset failed: %v", err)
+	}
+	if _, ok := reloaded.GetByID("zapret"); !ok {
+		t.Fatal("expected zapret to be restored after Reset")
+	}
+	if got := len(reloaded.GetAll()); got != defaultCount {
+		t.Fatalf("expected %d providers after Reset, got %d", defaultCount, got)
+	}
+	if len(reloaded.deletedIDs) != 0 {
+		t.Fatalf("expected deletedIDs to be cleared after Reset, got %+v", reloaded.deletedIDs)
+	}
+	if _, err := os.Stat(cfgFile); !os.IsNotExist(err) {
+		t.Fatalf("expected cfgFile %s to be removed on Reset, stat err=%v", cfgFile, err)
+	}
+
+	// Reloading after Reset keeps all default providers.
+	afterReset := newTestManager(cfgFile)
+	if got := len(afterReset.GetAll()); got != defaultCount {
+		t.Fatalf("expected %d providers after reload post-Reset, got %d", defaultCount, got)
+	}
+}
+
+func TestProvidersManager_LoadLegacyArrayFormat(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgFile := filepath.Join(tmpDir, "legacy_providers.json")
+
+	legacy := []domain.Provider{
+		{
+			ID:       "legacy-custom",
+			Name:     "Legacy Custom DNS",
+			Kind:     domain.KindDoH,
+			Endpoint: "https://legacy.example/dns-query",
+			Enabled:  true,
+		},
+	}
+	data, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatalf("marshal legacy: %v", err)
+	}
+	if err := os.WriteFile(cfgFile, data, 0644); err != nil {
+		t.Fatalf("write legacy file: %v", err)
+	}
+
+	mgr := newTestManager(cfgFile)
+	if got := len(mgr.GetAll()); got != len(defaultProviders)+1 {
+		t.Fatalf("expected %d providers, got %d", len(defaultProviders)+1, got)
+	}
+	p, ok := mgr.GetByID("legacy-custom")
+	if !ok || !p.IsCustom {
+		t.Fatalf("expected legacy-custom to be loaded with IsCustom=true, got ok=%v p=%+v", ok, p)
 	}
 }

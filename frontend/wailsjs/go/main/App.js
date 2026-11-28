@@ -14,6 +14,10 @@ export function ApplyRoutes(arg1, arg2) {
   return window['go']['main']['App']['ApplyRoutes'](arg1, arg2);
 }
 
+export function CancelProbe() {
+  return window['go']['main']['App']['CancelProbe']();
+}
+
 export function ClearRoutes() {
   return window['go']['main']['App']['ClearRoutes']();
 }
@@ -48,6 +52,10 @@ export function SyncCatalog() {
 
 export function TestProviders(arg1) {
   return window['go']['main']['App']['TestProviders'](arg1);
+}
+
+export function TestProvidersList(arg1) {
+  return window['go']['main']['App']['TestProvidersList'](arg1);
 }
 
 export function ToggleProvider(arg1, arg2) {

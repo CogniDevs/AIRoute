@@ -18,16 +18,30 @@ import (
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
+type hostsManager interface {
+	GetHostsPath() string
+	GetActiveRoutes() (bool, map[domain.ServiceTarget]domain.ServiceRoute, int, int)
+	ApplyServiceRoutes(routes map[domain.ServiceTarget]domain.ServiceRoute) error
+	ClearRoute() error
+}
+
 // App struct manages core backend services and bridges with Wails frontend.
 type App struct {
 	ctx          context.Context
 	providersMgr *providers.Manager
-	hostsMgr     *hosts.Manager
+	hostsMgr     hostsManager
 	prober       *probe.Prober
 	proxyServer  *proxy.Server
 
 	mu           sync.RWMutex
 	latestProbes []domain.ProbeResult
+	lastFailed   map[domain.ServiceTarget]string
+
+	probeMu     sync.Mutex
+	probeCancel context.CancelFunc
+	probeSeq    uint64
+
+	emitFn func(eventName string, optionalData ...interface{})
 }
 
 // NewApp creates a new App application struct.
@@ -45,9 +59,66 @@ func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 }
 
+func (a *App) emitEvent(eventName string, optionalData ...interface{}) {
+	if a.emitFn != nil {
+		a.emitFn(eventName, optionalData...)
+		return
+	}
+	if a.ctx != nil {
+		wailsruntime.EventsEmit(a.ctx, eventName, optionalData...)
+	}
+}
+
 // GetStatus returns the current route state, parsing hosts and proxy status.
 func (a *App) GetStatus() domain.RouteState {
 	isActive, routes, patchedCount, totalCount := a.hostsMgr.GetActiveRoutes()
+	if routes == nil {
+		routes = make(map[domain.ServiceTarget]domain.ServiceRoute)
+	}
+
+	// Populate ProviderID from ProviderName when hosts entry omitted ID (legacy/auto).
+	var providerIDByName map[string]string
+	for t, r := range routes {
+		if (r.ProviderID == "" || r.ProviderID == "auto") && r.ProviderName != "" {
+			if providerIDByName == nil {
+				allProviders := a.providersMgr.GetAll()
+				providerIDByName = make(map[string]string, len(allProviders))
+				for _, p := range allProviders {
+					key := strings.ToLower(strings.TrimSpace(p.Name))
+					if key != "" {
+						providerIDByName[key] = p.ID
+					}
+				}
+			}
+			if id, ok := providerIDByName[strings.ToLower(strings.TrimSpace(r.ProviderName))]; ok {
+				r.ProviderID = id
+				routes[t] = r
+			}
+		}
+	}
+
+	a.mu.RLock()
+	var failedTargets map[domain.ServiceTarget]string
+	if len(a.lastFailed) > 0 {
+		failedTargets = make(map[domain.ServiceTarget]string, len(a.lastFailed))
+		for t, msg := range a.lastFailed {
+			if msg == "" {
+				continue
+			}
+			failedTargets[t] = msg
+			if r, ok := routes[t]; !ok {
+				routes[t] = domain.ServiceRoute{
+					Target:  t,
+					Enabled: false,
+					Error:   msg,
+				}
+			} else if !r.Enabled {
+				r.Error = msg
+				routes[t] = r
+			}
+		}
+	}
+	a.mu.RUnlock()
 
 	proxyRunning := a.proxyServer.IsRunning()
 	proxyAddr := a.proxyServer.GetAddr()
@@ -58,15 +129,16 @@ func (a *App) GetStatus() domain.RouteState {
 	}
 
 	state := domain.RouteState{
-		IsEnabled:    isActive || proxyRunning,
-		ActiveMode:   mode,
-		LastUpdated:  time.Now(),
-		Routes:       routes,
-		PatchedCount: patchedCount,
-		TotalCount:   totalCount,
-		HostsPath:    a.hostsMgr.GetHostsPath(),
-		ProxyRunning: proxyRunning,
-		ProxyAddr:    proxyAddr,
+		IsEnabled:     isActive || proxyRunning,
+		ActiveMode:    mode,
+		LastUpdated:   time.Now(),
+		Routes:        routes,
+		PatchedCount:  patchedCount,
+		TotalCount:    totalCount,
+		HostsPath:     a.hostsMgr.GetHostsPath(),
+		ProxyRunning:  proxyRunning,
+		ProxyAddr:     proxyAddr,
+		FailedTargets: failedTargets,
 	}
 
 	if isActive {
@@ -85,58 +157,182 @@ func (a *App) GetHostsPath() string {
 	return a.hostsMgr.GetHostsPath()
 }
 
+func (a *App) startProbeCtx() (context.Context, func()) {
+	a.probeMu.Lock()
+	if a.probeCancel != nil {
+		a.probeCancel()
+	}
+	baseCtx := a.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(baseCtx)
+	a.probeSeq++
+	seq := a.probeSeq
+	a.probeCancel = cancel
+	a.probeMu.Unlock()
+
+	cleanup := func() {
+		cancel()
+		a.probeMu.Lock()
+		if a.probeSeq == seq {
+			a.probeCancel = nil
+		}
+		a.probeMu.Unlock()
+	}
+	return ctx, cleanup
+}
+
+// CancelProbe cancels an active provider scan or auto-route probe.
+func (a *App) CancelProbe() {
+	a.probeMu.Lock()
+	cancel := a.probeCancel
+	a.probeCancel = nil
+	a.probeMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	a.emitEvent("probe:cancelled")
+}
+
+func normalizeTargets(targets []domain.ServiceTarget) []domain.ServiceTarget {
+	if len(targets) == 0 {
+		return append([]domain.ServiceTarget(nil), domain.AllServiceTargets...)
+	}
+	seen := make(map[domain.ServiceTarget]bool, len(targets))
+	out := make([]domain.ServiceTarget, 0, len(targets))
+	for _, t := range targets {
+		if t == "" {
+			continue
+		}
+		if t == domain.TargetAll {
+			for _, concrete := range domain.AllServiceTargets {
+				if !seen[concrete] {
+					seen[concrete] = true
+					out = append(out, concrete)
+				}
+			}
+			continue
+		}
+		if !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		return append([]domain.ServiceTarget(nil), domain.AllServiceTargets...)
+	}
+	return out
+}
+
+// TestProvidersList streams benchmarks across all enabled providers for the given targets.
+func (a *App) TestProvidersList(targets []domain.ServiceTarget) []domain.ProbeResult {
+	normTargets := normalizeTargets(targets)
+	ctx, cleanup := a.startProbeCtx()
+	defer cleanup()
+	return a.scanProviders(ctx, a.providersMgr.GetAll(), normTargets)
+}
+
 // TestProviders streams benchmarks across all providers and AI targets.
 func (a *App) TestProviders(target domain.ServiceTarget) []domain.ProbeResult {
-	targets := domain.AllServiceTargets
+	var targets []domain.ServiceTarget
 	if target != "" && target != domain.TargetAll {
 		targets = []domain.ServiceTarget{target}
 	}
+	return a.TestProvidersList(targets)
+}
 
-	allProviders := a.providersMgr.GetAll()
-	var provIDs []string
-	for _, p := range allProviders {
+type probeKey struct {
+	provID string
+	target domain.ServiceTarget
+}
+
+func (a *App) mergeProbeResults(results []domain.ProbeResult, keys ...probeKey) {
+	if len(results) == 0 && len(keys) == 0 {
+		return
+	}
+	replaced := make(map[probeKey]bool, len(results)+len(keys))
+	for _, k := range keys {
+		replaced[k] = true
+	}
+	for _, r := range results {
+		replaced[probeKey{provID: r.ProviderID, target: r.Target}] = true
+	}
+
+	a.mu.Lock()
+	filtered := make([]domain.ProbeResult, 0, len(a.latestProbes)+len(results))
+	for _, existing := range a.latestProbes {
+		if !replaced[probeKey{provID: existing.ProviderID, target: existing.Target}] {
+			filtered = append(filtered, existing)
+		}
+	}
+	a.latestProbes = append(filtered, results...)
+	a.mu.Unlock()
+}
+
+func (a *App) scanProviders(ctx context.Context, providersList []domain.Provider, targets []domain.ServiceTarget) []domain.ProbeResult {
+	provIDs := make([]string, 0, len(providersList))
+	provNames := make(map[string]string, len(providersList))
+	for _, p := range providersList {
 		if p.Enabled {
 			provIDs = append(provIDs, p.ID)
+			provNames[p.ID] = p.Name
 		}
 	}
+	total := len(provIDs)
 
-	if a.ctx != nil {
-		wailsruntime.EventsEmit(a.ctx, "probe:start", provIDs)
-	}
+	a.emitEvent("probe:start", provIDs)
 
-	onStart := func(provID string) {
-		if a.ctx != nil {
-			wailsruntime.EventsEmit(a.ctx, "probe:provider_start", provID)
-		}
+	var progressMu sync.Mutex
+	done := 0
+
+	onStart := func(provID, provName string) {
+		progressMu.Lock()
+		currentDone := done
+		progressMu.Unlock()
+
+		a.emitEvent("probe:progress", map[string]interface{}{
+			"done":         currentDone,
+			"total":        total,
+			"current_id":   provID,
+			"current_name": provName,
+		})
 	}
 
 	onDone := func(provID string, results []domain.ProbeResult) {
-		a.mu.Lock()
-		// Remove previous results for this provider
-		var filtered []domain.ProbeResult
-		for _, r := range a.latestProbes {
-			if r.ProviderID != provID {
-				filtered = append(filtered, r)
-			}
+		keys := make([]probeKey, 0, len(targets))
+		for _, t := range targets {
+			keys = append(keys, probeKey{provID: provID, target: t})
 		}
-		a.latestProbes = append(filtered, results...)
-		a.mu.Unlock()
+		a.mergeProbeResults(results, keys...)
 
-		if a.ctx != nil {
-			wailsruntime.EventsEmit(a.ctx, "probe:provider", map[string]interface{}{
-				"provider_id": provID,
-				"results":     results,
-			})
-		}
-	}
+		progressMu.Lock()
+		done++
+		currentDone := done
+		progressMu.Unlock()
 
-	results := a.prober.ProbeAllProvidersStream(allProviders, targets, onStart, onDone)
-
-	if a.ctx != nil {
-		wailsruntime.EventsEmit(a.ctx, "probe:done", map[string]interface{}{
-			"results": results,
+		a.emitEvent("probe:provider", map[string]interface{}{
+			"provider_id": provID,
+			"results":     results,
+		})
+		a.emitEvent("probe:progress", map[string]interface{}{
+			"done":         currentDone,
+			"total":        total,
+			"current_id":   provID,
+			"current_name": provNames[provID],
 		})
 	}
+
+	results := a.prober.ProbeAllProvidersStreamCtx(ctx, providersList, targets, onStart, onDone)
+	if results == nil {
+		results = []domain.ProbeResult{}
+	}
+
+	a.emitEvent("probe:done", map[string]interface{}{
+		"results":   results,
+		"cancelled": ctx.Err() != nil,
+	})
 
 	return results
 }
@@ -157,21 +353,54 @@ func (a *App) ApplyAutoBest(enabledTargets []domain.ServiceTarget) (domain.Route
 
 // ApplyRoutes applies selected gateways per target to hosts and local proxy.
 func (a *App) ApplyRoutes(selections map[domain.ServiceTarget]string, enabledTargets []domain.ServiceTarget) (domain.RouteState, error) {
-	enabledMap := make(map[domain.ServiceTarget]bool)
+	enabledMap := make(map[domain.ServiceTarget]bool, len(enabledTargets))
 	for _, t := range enabledTargets {
-		enabledMap[t] = true
+		if t == domain.TargetAll {
+			for _, concrete := range domain.AllServiceTargets {
+				enabledMap[concrete] = true
+			}
+			continue
+		}
+		if t != "" {
+			enabledMap[t] = true
+		}
 	}
 
-	routes := make(map[domain.ServiceTarget]domain.ServiceRoute)
-
-	// Check if we need to run initial scan
+	// Only scan enabled targets with "auto" selection that are missing from latestProbes.
 	a.mu.RLock()
-	probesCount := len(a.latestProbes)
+	presentTargets := make(map[domain.ServiceTarget]bool)
+	for _, r := range a.latestProbes {
+		presentTargets[r.Target] = true
+	}
 	a.mu.RUnlock()
 
-	if probesCount == 0 {
-		_ = a.TestProviders(domain.TargetAll)
+	var missingTargets []domain.ServiceTarget
+	scannedInThisCall := make(map[domain.ServiceTarget]bool)
+	for _, target := range domain.AllServiceTargets {
+		if !enabledMap[target] {
+			continue
+		}
+		provID := selections[target]
+		if (provID == "" || provID == "auto") && !presentTargets[target] {
+			missingTargets = append(missingTargets, target)
+			scannedInThisCall[target] = true
+		}
 	}
+
+	ctx, cleanup := a.startProbeCtx()
+	defer cleanup()
+
+	if len(missingTargets) > 0 {
+		_ = a.scanProviders(ctx, a.providersMgr.GetAll(), missingTargets)
+		if ctx.Err() != nil {
+			state := a.GetStatus()
+			state.Message = "Подбор отменён"
+			return state, nil
+		}
+	}
+
+	routes := make(map[domain.ServiceTarget]domain.ServiceRoute, len(domain.AllServiceTargets))
+	failedTargets := make(map[domain.ServiceTarget]string)
 
 	for _, target := range domain.AllServiceTargets {
 		if !enabledMap[target] {
@@ -188,13 +417,24 @@ func (a *App) ApplyRoutes(selections map[domain.ServiceTarget]string, enabledTar
 		}
 
 		bestIP, provName, resolvedProvID, lat := a.findBestGateway(target, provID)
-		if bestIP == "" {
+		if bestIP == "" && !scannedInThisCall[target] {
 			// Try on-demand scan if not found
-			bestIP, provName, resolvedProvID, lat = a.probeOnDemand(target, provID)
+			bestIP, provName, resolvedProvID, lat = a.probeOnDemandCtx(ctx, target, provID)
+			if ctx.Err() != nil {
+				state := a.GetStatus()
+				state.Message = "Подбор отменён"
+				return state, nil
+			}
 		}
 
 		if bestIP == "" {
-			return a.GetStatus(), fmt.Errorf("не удалось найти рабочий чистый шлюз для сервиса %s", target)
+			failedTargets[target] = "Нет подходящих DNS"
+			routes[target] = domain.ServiceRoute{
+				Target:  target,
+				Enabled: false,
+				Error:   "Нет подходящих DNS",
+			}
+			continue
 		}
 
 		routes[target] = domain.ServiceRoute{
@@ -212,6 +452,14 @@ func (a *App) ApplyRoutes(selections map[domain.ServiceTarget]string, enabledTar
 		return a.GetStatus(), fmt.Errorf("ошибка записи в hosts: %w", err)
 	}
 
+	a.mu.Lock()
+	if len(failedTargets) > 0 {
+		a.lastFailed = failedTargets
+	} else {
+		a.lastFailed = nil
+	}
+	a.mu.Unlock()
+
 	// If local proxy is running, synchronize its routes
 	if a.proxyServer.IsRunning() {
 		a.proxyServer.UpdateRoutes(routes)
@@ -225,6 +473,9 @@ func (a *App) ClearRoutes() (domain.RouteState, error) {
 	if err := a.hostsMgr.ClearRoute(); err != nil {
 		return a.GetStatus(), fmt.Errorf("ошибка очистки hosts: %w", err)
 	}
+	a.mu.Lock()
+	a.lastFailed = nil
+	a.mu.Unlock()
 	return a.GetStatus(), nil
 }
 
@@ -552,7 +803,7 @@ func (a *App) findBestGateway(target domain.ServiceTarget, provID string) (bestI
 	return bestIP, provName, resolvedProvID, minLat
 }
 
-func (a *App) probeOnDemand(target domain.ServiceTarget, provID string) (string, string, string, int64) {
+func (a *App) probeOnDemandCtx(ctx context.Context, target domain.ServiceTarget, provID string) (string, string, string, int64) {
 	var providersList []domain.Provider
 	if provID == "auto" || provID == "" {
 		providersList = a.providersMgr.GetAll()
@@ -562,10 +813,18 @@ func (a *App) probeOnDemand(target domain.ServiceTarget, provID string) (string,
 		return "", "", provID, 0
 	}
 
-	results := a.prober.ProbeAllProvidersStream(providersList, []domain.ServiceTarget{target}, nil, nil)
-	a.mu.Lock()
-	a.latestProbes = append(a.latestProbes, results...)
-	a.mu.Unlock()
+	results := a.prober.ProbeAllProvidersStreamCtx(ctx, providersList, []domain.ServiceTarget{target}, nil, nil)
+	if ctx.Err() != nil {
+		return "", "", provID, 0
+	}
+
+	keys := make([]probeKey, 0, len(providersList))
+	for _, p := range providersList {
+		if p.Enabled {
+			keys = append(keys, probeKey{provID: p.ID, target: target})
+		}
+	}
+	a.mergeProbeResults(results, keys...)
 
 	var bestIP, provName, resolvedProvID string
 	var minLat int64 = 999999

@@ -3,12 +3,11 @@
   import {
     GetStatus,
     GetProviders,
-    TestProviders,
+    TestProvidersList,
+    CancelProbe,
     ApplyAutoBest,
     ApplyRoutes,
     ClearRoutes,
-    VerifyActive,
-    DiagnoseRoutes,
     ToggleProxy,
     AddCustomProvider,
     UpdateProvider,
@@ -18,22 +17,32 @@
     SyncCatalog
   } from '../wailsjs/go/main/App.js';
   import { EventsOn, EventsOff } from '../wailsjs/runtime/runtime.js';
-  import { domain, main } from '../wailsjs/go/models';
+  import { domain } from '../wailsjs/go/models';
   import logoImg from './assets/images/logo-universal.png';
 
   type Tab = 'routes' | 'servers' | 'settings';
   let activeTab: Tab = 'routes';
 
+  const STORAGE_TARGET_ENABLED = 'airoute_target_enabled';
+  const STORAGE_SERVER_TEST_TARGETS = 'airoute_server_test_targets';
+
   const ALL_SERVICES = [
-    { id: 'gemini', name: 'Google Gemini', desc: 'Gemini Web, AI Studio, Generative Language API' },
-    { id: 'claude', name: 'Anthropic Claude', desc: 'Claude AI, Anthropic API, Claude CDN' },
-    { id: 'chatgpt', name: 'OpenAI ChatGPT', desc: 'ChatGPT, OpenAI API, Sora, Auth0' },
-    { id: 'antigravity', name: 'Antigravity IDE', desc: 'CloudCode PA, JetSki WebChannel, AICode' },
-    { id: 'cursor', name: 'Cursor IDE', desc: 'Cursor API, Repo42, Cloudflare Edge' },
-    { id: 'copilot', name: 'GitHub Copilot', desc: 'Copilot API, Proxy, Models GitHub AI' },
-    { id: 'windsurf', name: 'Windsurf / Codeium', desc: 'Windsurf IDE, Codeium API, Inference' },
-    { id: 'grok', name: 'xAI Grok', desc: 'Grok Web, xAI API' }
+    { id: 'gemini', shortName: 'Gemini', name: 'Google Gemini', desc: 'Gemini Web, AI Studio, Generative Language API' },
+    { id: 'claude', shortName: 'Claude', name: 'Anthropic Claude', desc: 'Claude AI, Anthropic API, Claude CDN' },
+    { id: 'chatgpt', shortName: 'ChatGPT', name: 'OpenAI ChatGPT', desc: 'ChatGPT, OpenAI API, Sora, Auth0' },
+    { id: 'antigravity', shortName: 'Antigravity', name: 'Antigravity IDE', desc: 'CloudCode PA, JetSki WebChannel, AICode' },
+    { id: 'cursor', shortName: 'Cursor', name: 'Cursor IDE', desc: 'Cursor API, Repo42, Cloudflare Edge' },
+    { id: 'copilot', shortName: 'Copilot', name: 'GitHub Copilot', desc: 'Copilot API, Proxy, Models GitHub AI' },
+    { id: 'windsurf', shortName: 'Windsurf', name: 'Windsurf / Codeium', desc: 'Windsurf IDE, Codeium API, Inference' },
+    { id: 'grok', shortName: 'Grok', name: 'xAI Grok', desc: 'Grok Web, xAI API' }
   ];
+
+  interface ProbeProgress {
+    done: number;
+    total: number;
+    current_id: string;
+    current_name: string;
+  }
 
   let status: domain.RouteState = new domain.RouteState({
     is_enabled: false,
@@ -48,38 +57,98 @@
     total_count: ALL_SERVICES.length,
     hosts_path: '',
     proxy_running: false,
-    proxy_addr: ''
+    proxy_addr: '',
+    failed_targets: {}
   });
 
   let providers: domain.Provider[] = [];
   let probeResults: domain.ProbeResult[] = [];
   let probingProviders = new Set<string>();
-  let diagnosticResults: main.RouteDiagnostic[] = [];
+  let probeProgress: ProbeProgress = {
+    done: 0,
+    total: 0,
+    current_id: '',
+    current_name: ''
+  };
 
   let isScanning: boolean = false;
   let isApplying: boolean = false;
-  let isVerifying: boolean = false;
-  let isDiagnosing: boolean = false;
+  let isCancelling: boolean = false;
   let isTogglingProxy: boolean = false;
   let isSyncingCatalog: boolean = false;
   let errorMessage: string = '';
   let successNotice: string = '';
+  let noticeTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Filters
   let hideBrokenServers: boolean = true;
   let hideBrokenInSelectors: boolean = true;
 
+  function loadTargetEnabled(): Record<string, boolean> {
+    const defaults: Record<string, boolean> = {};
+    for (const s of ALL_SERVICES) {
+      defaults[s.id] = true;
+    }
+    try {
+      if (typeof localStorage === 'undefined') return defaults;
+      const raw = localStorage.getItem(STORAGE_TARGET_ENABLED);
+      if (!raw) return defaults;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        for (const s of ALL_SERVICES) {
+          if (typeof parsed[s.id] === 'boolean') {
+            defaults[s.id] = parsed[s.id];
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed localStorage
+    }
+    return defaults;
+  }
+
+  function saveTargetEnabled() {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(STORAGE_TARGET_ENABLED, JSON.stringify(targetEnabled));
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  function loadServerTestTargets(): string[] {
+    const allIds = ALL_SERVICES.map(s => s.id);
+    try {
+      if (typeof localStorage === 'undefined') return allIds;
+      const raw = localStorage.getItem(STORAGE_SERVER_TEST_TARGETS);
+      if (!raw) return allIds;
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return allIds.filter(id => parsed.includes(id));
+      }
+      if (parsed && typeof parsed === 'object') {
+        return allIds.filter(id => parsed[id] !== false);
+      }
+    } catch {
+      // Ignore malformed localStorage
+    }
+    return allIds;
+  }
+
+  function saveServerTestTargets(targets: string[]) {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(STORAGE_SERVER_TEST_TARGETS, JSON.stringify(targets));
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
   // Local selections per service
-  let targetEnabled: Record<string, boolean> = {
-    gemini: true,
-    claude: true,
-    chatgpt: true,
-    antigravity: true,
-    cursor: true,
-    copilot: true,
-    windsurf: true,
-    grok: true
-  };
+  let targetEnabled: Record<string, boolean> = loadTargetEnabled();
+  let selectedServerTargets: string[] = loadServerTestTargets();
 
   let targetProvider: Record<string, string> = {
     gemini: 'auto',
@@ -106,7 +175,110 @@
   let newEndpoint: string = '';
   let newIP: string = '';
 
+  function showNotice(msg: string, ms: number = 4000) {
+    if (noticeTimer) {
+      clearTimeout(noticeTimer);
+      noticeTimer = null;
+    }
+    successNotice = msg;
+    if (msg) {
+      noticeTimer = setTimeout(() => {
+        successNotice = '';
+        noticeTimer = null;
+      }, ms);
+    }
+  }
+
+  function mergeProbeResults(incoming: domain.ProbeResult[]) {
+    if (!incoming || incoming.length === 0) return;
+    const replacedKeys = new Set(incoming.map(r => `${r.provider_id}:${r.target}`));
+    const kept = probeResults.filter(r => !replacedKeys.has(`${r.provider_id}:${r.target}`));
+    probeResults = [...kept, ...incoming];
+  }
+
+  function syncTargetProvidersFromStatus(st: domain.RouteState) {
+    if (!st || !st.routes) return;
+    const next = { ...targetProvider };
+    let changed = false;
+    for (const s of ALL_SERVICES) {
+      const r = st.routes[s.id];
+      if (r && r.enabled && r.provider_id && r.provider_id !== 'auto') {
+        if (next[s.id] !== r.provider_id) {
+          next[s.id] = r.provider_id;
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      targetProvider = next;
+    }
+  }
+
+  function getServiceName(targetId: string): string {
+    return ALL_SERVICES.find(s => s.id === targetId)?.name || targetId;
+  }
+
+  function isProviderInMainOptions(
+    provId: string,
+    srvId: string,
+    provs: domain.Provider[],
+    matrix: Record<string, domain.ProbeResult>,
+    hideBroken: boolean
+  ): boolean {
+    if (!provId || provId === 'auto') return true;
+    const prov = provs.find(p => p.id === provId);
+    if (!prov || !prov.enabled) return false;
+    const probe = matrix[`${prov.id}:${srvId}`];
+    if (!probe || probe.is_clean) return true;
+    return !hideBroken;
+  }
+
+  function getFallbackProviderLabel(
+    provId: string,
+    srvId: string,
+    provs: domain.Provider[],
+    st: domain.RouteState,
+    matrix: Record<string, domain.ProbeResult>
+  ): string {
+    const prov = provs.find(p => p.id === provId);
+    if (prov) {
+      if (!prov.enabled) return `${prov.name} (отключен)`;
+      const probe = matrix[`${prov.id}:${srvId}`];
+      if (probe && !probe.is_clean) {
+        return `${prov.name} — недоступен (${probe.reason || 'ошибка'})`;
+      }
+      return prov.name;
+    }
+    const route = st?.routes?.[srvId];
+    if (route && route.provider_id === provId && route.provider_name) {
+      return route.provider_name;
+    }
+    return provId;
+  }
+
+  function toggleServerTestTarget(id: string) {
+    const selected = new Set(selectedServerTargets);
+    if (selected.has(id)) {
+      selected.delete(id);
+    } else {
+      selected.add(id);
+    }
+    selectedServerTargets = ALL_SERVICES.map(s => s.id).filter(sid => selected.has(sid));
+    saveServerTestTargets(selectedServerTargets);
+  }
+
+  function selectAllServerTestTargets() {
+    selectedServerTargets = ALL_SERVICES.map(s => s.id);
+    saveServerTestTargets(selectedServerTargets);
+  }
+
   // Svelte 3 reactive computations
+  $: activeServerServices = ALL_SERVICES.filter(s => selectedServerTargets.includes(s.id));
+
+  $: progressPercent = probeProgress.total > 0
+    ? Math.min(100, Math.round((probeProgress.done / probeProgress.total) * 100))
+    : 0;
+
   $: probeMatrix = (() => {
     const map: Record<string, domain.ProbeResult> = {};
     for (const r of probeResults) {
@@ -140,7 +312,7 @@
       let firstReason = '';
       let tested = false;
 
-      for (const s of ALL_SERVICES) {
+      for (const s of activeServerServices) {
         const r = probeMatrix[`${p.id}:${s.id}`];
         if (r) {
           tested = true;
@@ -211,59 +383,77 @@
   })();
 
   onMount(async () => {
-    await refreshState();
-    await loadProviders();
+    await Promise.all([refreshState(), loadProviders()]);
 
     EventsOn('probe:start', (ids: string[]) => {
-      probingProviders = new Set(ids);
+      const list = Array.isArray(ids) ? ids : [];
+      probingProviders = new Set(list);
       isScanning = true;
+      isCancelling = false;
+      probeProgress = {
+        done: 0,
+        total: list.length,
+        current_id: '',
+        current_name: ''
+      };
+    });
+
+    EventsOn('probe:progress', (data: Partial<ProbeProgress>) => {
+      if (!data) return;
+      probeProgress = {
+        done: typeof data.done === 'number' ? data.done : probeProgress.done,
+        total: typeof data.total === 'number' ? data.total : probeProgress.total,
+        current_id: data.current_id || '',
+        current_name: data.current_name || ''
+      };
     });
 
     EventsOn('probe:provider', (data: { provider_id: string; results: domain.ProbeResult[] }) => {
+      if (!data) return;
       probingProviders.delete(data.provider_id);
       probingProviders = new Set(probingProviders);
-
-      const other = probeResults.filter(r => r.provider_id !== data.provider_id);
-      probeResults = [...other, ...data.results];
-    });
-
-    EventsOn('probe:done', (data: { results: domain.ProbeResult[] }) => {
-      probingProviders = new Set();
-      isScanning = false;
-      if (data && data.results) {
-        probeResults = data.results;
+      if (Array.isArray(data.results)) {
+        mergeProbeResults(data.results);
       }
     });
 
-    EventsOn('diagnostics:done', (results: main.RouteDiagnostic[]) => {
-      isDiagnosing = false;
-      if (Array.isArray(results)) {
-        diagnosticResults = results;
+    EventsOn('probe:cancelled', () => {
+      probingProviders = new Set();
+      isScanning = false;
+      isCancelling = false;
+      probeProgress = { done: 0, total: 0, current_id: '', current_name: '' };
+    });
+
+    EventsOn('probe:done', (data: { results?: domain.ProbeResult[]; cancelled?: boolean }) => {
+      probingProviders = new Set();
+      isScanning = false;
+      isCancelling = false;
+      probeProgress = { done: 0, total: 0, current_id: '', current_name: '' };
+      if (data && Array.isArray(data.results)) {
+        mergeProbeResults(data.results);
+      }
+      if (data && data.cancelled) {
+        showNotice('Сканирование отменено', 3000);
       }
     });
   });
 
   onDestroy(() => {
+    if (noticeTimer) {
+      clearTimeout(noticeTimer);
+      noticeTimer = null;
+    }
     EventsOff('probe:start');
+    EventsOff('probe:progress');
     EventsOff('probe:provider');
+    EventsOff('probe:cancelled');
     EventsOff('probe:done');
-    EventsOff('diagnostics:done');
   });
 
   async function refreshState() {
     try {
       status = await GetStatus();
-      if (status.routes) {
-        for (const s of ALL_SERVICES) {
-          const r = status.routes[s.id];
-          if (r) {
-            targetEnabled[s.id] = r.enabled;
-            if (r.provider_id) {
-              targetProvider[s.id] = r.provider_id;
-            }
-          }
-        }
-      }
+      syncTargetProvidersFromStatus(status);
     } catch (err: any) {
       errorMessage = String(err);
     }
@@ -281,10 +471,39 @@
     return ALL_SERVICES.filter(s => targetEnabled[s.id]).map(s => s.id);
   }
 
+  function reportApplyOutcome(st: domain.RouteState, defaultSuccessMsg: string) {
+    if (st.message === 'Подбор отменён') {
+      showNotice('Подбор маршрутов отменён', 3000);
+      return;
+    }
+    const failedKeys = Object.keys(st.failed_targets || {});
+    if (failedKeys.length > 0) {
+      const failedNames = failedKeys.map(id => getServiceName(id)).join(', ');
+      if (st.patched_count === 0) {
+        errorMessage = `Нет подходящих DNS для: ${failedNames}`;
+      } else {
+        showNotice(`Маршруты обновлены (${st.patched_count}). Нет подходящих DNS для: ${failedNames}`, 5000);
+      }
+      return;
+    }
+    showNotice(defaultSuccessMsg, 4000);
+  }
+
+  async function handleCancelProbe() {
+    if (isCancelling) return;
+    isCancelling = true;
+    try {
+      await CancelProbe();
+    } catch (err: any) {
+      errorMessage = String(err);
+      isCancelling = false;
+    }
+  }
+
   async function handleAutoBest() {
     isApplying = true;
     errorMessage = '';
-    successNotice = '';
+    showNotice('');
     try {
       const enabled = getEnabledTargets();
       if (enabled.length === 0) {
@@ -292,40 +511,40 @@
         return;
       }
       status = await ApplyAutoBest(enabled);
-      successNotice = 'Лучшие шлюзы подобраны и записаны в hosts';
-      setTimeout(() => successNotice = '', 4000);
+      syncTargetProvidersFromStatus(status);
+      reportApplyOutcome(status, 'Лучшие шлюзы подобраны и записаны в hosts');
     } catch (err: any) {
       errorMessage = String(err);
     } finally {
       isApplying = false;
+      isCancelling = false;
     }
   }
 
   async function handleApplyManual() {
     isApplying = true;
     errorMessage = '';
-    successNotice = '';
+    showNotice('');
     try {
       const enabled = getEnabledTargets();
       status = await ApplyRoutes(targetProvider, enabled);
-      successNotice = 'Маршруты успешно обновлены в hosts';
-      setTimeout(() => successNotice = '', 4000);
+      syncTargetProvidersFromStatus(status);
+      reportApplyOutcome(status, 'Маршруты успешно обновлены в hosts');
     } catch (err: any) {
       errorMessage = String(err);
     } finally {
       isApplying = false;
+      isCancelling = false;
     }
   }
 
   async function handleClearHosts() {
     isApplying = true;
     errorMessage = '';
-    successNotice = '';
+    showNotice('');
     try {
       status = await ClearRoutes();
-      diagnosticResults = [];
-      successNotice = 'Файл hosts успешно очищен от правил AIRoute';
-      setTimeout(() => successNotice = '', 4000);
+      showNotice('Файл hosts успешно очищен от правил AIRoute', 4000);
     } catch (err: any) {
       errorMessage = String(err);
     } finally {
@@ -333,82 +552,69 @@
     }
   }
 
-  async function handleVerifyActive() {
-    isVerifying = true;
-    errorMessage = '';
-    successNotice = '';
-    try {
-      // Backend updates fresh RTT directly into route state and hosts metadata
-      status = await VerifyActive();
-      successNotice = 'Пинг активных шлюзов обновлён';
-      setTimeout(() => successNotice = '', 3000);
-    } catch (err: any) {
-      errorMessage = String(err);
-    } finally {
-      isVerifying = false;
-    }
-  }
-
-  async function handleDiagnoseRoutes() {
-    isDiagnosing = true;
-    errorMessage = '';
-    successNotice = '';
-    try {
-      diagnosticResults = await DiagnoseRoutes();
-    } catch (err: any) {
-      errorMessage = String(err);
-    } finally {
-      isDiagnosing = false;
-    }
-  }
-
-  function getServiceName(targetId: string): string {
-    return ALL_SERVICES.find(s => s.id === targetId)?.name || targetId;
-  }
-
-  function getDiagStatusLabel(diagStatus: string): string {
-    switch (diagStatus) {
-      case 'ok':
-        return 'OK';
-      case 'warning':
-        return 'Внимание';
-      case 'error':
-        return 'Ошибка';
-      case 'disabled':
-        return 'Отключен';
-      default:
-        return diagStatus;
-    }
-  }
-
   async function handleTestAll() {
+    if (selectedServerTargets.length === 0) {
+      errorMessage = 'Выберите хотя бы один сервис для замера пинга';
+      return;
+    }
     isScanning = true;
+    isCancelling = false;
     errorMessage = '';
+    showNotice('');
     try {
-      probeResults = await TestProviders('all');
+      const res = await TestProvidersList(selectedServerTargets);
+      if (Array.isArray(res) && res.length > 0) {
+        mergeProbeResults(res);
+      }
     } catch (err: any) {
       errorMessage = String(err);
     } finally {
       isScanning = false;
+      isCancelling = false;
+      probeProgress = { done: 0, total: 0, current_id: '', current_name: '' };
     }
   }
 
   async function handleApplyProviderToAll(provId: string) {
     isApplying = true;
     errorMessage = '';
-    successNotice = '';
+    showNotice('');
     try {
-      for (const s of ALL_SERVICES) {
-        targetProvider[s.id] = provId;
-      }
       const enabled = getEnabledTargets();
-      status = await ApplyRoutes(targetProvider, enabled);
-      successNotice = 'Все сервисы переключены на выбранный DNS';
-      setTimeout(() => successNotice = '', 4000);
+      if (enabled.length === 0) {
+        errorMessage = 'Включите хотя бы один сервис на вкладке «Маршруты»';
+        return;
+      }
+      const nextSelections = { ...targetProvider };
+      for (const id of enabled) {
+        nextSelections[id] = provId;
+      }
+      targetProvider = nextSelections;
+
+      status = await ApplyRoutes(nextSelections, enabled);
+      syncTargetProvidersFromStatus(status);
+
+      const provName = providers.find(p => p.id === provId)?.name || provId;
+      if (status.message === 'Подбор отменён') {
+        showNotice('Применение отменено', 3000);
+        return;
+      }
+      const failedKeys = Object.keys(status.failed_targets || {});
+      if (failedKeys.length > 0) {
+        const failedNames = failedKeys.map(id => getServiceName(id)).join(', ');
+        if (failedKeys.length >= enabled.length) {
+          errorMessage = `На "${provName}" нет подходящих DNS ни для одного из выбранных сервисов`;
+        } else {
+          showNotice(`"${provName}" применён (${status.patched_count}). Нет подходящих DNS для: ${failedNames}`, 5000);
+        }
+      } else {
+        showNotice(`Все выбранные сервисы переключены на "${provName}"`, 4000);
+      }
     } catch (err: any) {
       errorMessage = String(err);
     } finally {
       isApplying = false;
+      isCancelling = false;
     }
   }
 
@@ -427,8 +633,7 @@
 
   function copyProxyEnv() {
     navigator.clipboard.writeText('http://127.0.0.1:2080');
-    successNotice = 'Адрес прокси http://127.0.0.1:2080 скопирован в буфер';
-    setTimeout(() => successNotice = '', 3000);
+    showNotice('Адрес прокси http://127.0.0.1:2080 скопирован в буфер', 3000);
   }
 
   // Provider Editing
@@ -468,8 +673,7 @@
       await UpdateProvider(updated);
       await loadProviders();
       closeEditModal();
-      successNotice = `Сервер "${updated.name}" сохранен`;
-      setTimeout(() => successNotice = '', 3000);
+      showNotice(`Сервер "${updated.name}" сохранен`, 3000);
     } catch (err: any) {
       errorMessage = String(err);
     }
@@ -489,8 +693,7 @@
     try {
       await ResetDefaultProviders();
       await loadProviders();
-      successNotice = 'Серверы сброшены к значениям по умолчанию';
-      setTimeout(() => successNotice = '', 3000);
+      showNotice('Серверы сброшены к значениям по умолчанию', 3000);
     } catch (err: any) {
       errorMessage = String(err);
     }
@@ -499,12 +702,11 @@
   async function handleSyncCatalog() {
     isSyncingCatalog = true;
     errorMessage = '';
-    successNotice = '';
+    showNotice('');
     try {
       const count = await SyncCatalog();
       await loadProviders();
-      successNotice = `Синхронизировано ${count} серверов из онлайн-каталога`;
-      setTimeout(() => successNotice = '', 4000);
+      showNotice(`Синхронизировано ${count} серверов из онлайн-каталога`, 4000);
     } catch (err: any) {
       errorMessage = String(err);
     } finally {
@@ -516,8 +718,7 @@
     const textToCopy = prov.endpoint || (prov.gateways && prov.gateways[0]) || '';
     if (textToCopy) {
       navigator.clipboard.writeText(textToCopy);
-      successNotice = `Адрес "${textToCopy}" скопирован в буфер`;
-      setTimeout(() => successNotice = '', 3000);
+      showNotice(`Адрес "${textToCopy}" скопирован в буфер`, 3000);
     }
   }
 
@@ -544,8 +745,7 @@
       newIP = '';
       await loadProviders();
       activeTab = 'servers';
-      successNotice = `Сервер "${p.name}" добавлен`;
-      setTimeout(() => successNotice = '', 3000);
+      showNotice(`Сервер "${p.name}" добавлен`, 3000);
     } catch (err: any) {
       errorMessage = String(err);
     }
@@ -554,9 +754,9 @@
   async function handleRemove(id: string) {
     try {
       await RemoveCustomProvider(id);
+      probeResults = probeResults.filter(r => r.provider_id !== id);
       await loadProviders();
-      successNotice = 'Сервер удален';
-      setTimeout(() => successNotice = '', 3000);
+      showNotice('Сервер удален', 3000);
     } catch (err: any) {
       errorMessage = String(err);
     }
@@ -612,7 +812,12 @@
         <line x1="12" y1="16" x2="12.01" y2="16"></line>
       </svg>
       <span>{errorMessage}</span>
-      <button class="icon-close" on:click={() => errorMessage = ''}>✕</button>
+      <button class="icon-close" on:click={() => errorMessage = ''} aria-label="Закрыть">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
     </div>
   {/if}
 
@@ -623,7 +828,12 @@
         <polyline points="22 4 12 14.01 9 11.01"></polyline>
       </svg>
       <span>{successNotice}</span>
-      <button class="icon-close" on:click={() => successNotice = ''}>✕</button>
+      <button class="icon-close" on:click={() => showNotice('')} aria-label="Закрыть">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
     </div>
   {/if}
 
@@ -645,9 +855,19 @@
                 {/if}
               </span>
             </div>
-            <div class="hero-path" title={status.hosts_path}>
-              <span>hosts:</span> {status.hosts_path || 'Определяется...'}
-            </div>
+            {#if isScanning || isApplying}
+              <div class="hero-subline hero-progress-text" title={probeProgress.current_name || ''}>
+                {#if probeProgress.total > 0}
+                  Проверка шлюзов: {probeProgress.done} / {probeProgress.total}{#if probeProgress.current_name} — {probeProgress.current_name}{/if}
+                {:else}
+                  Подбор и применение маршрутов...
+                {/if}
+              </div>
+            {:else}
+              <div class="hero-subline hero-path" title={status.hosts_path}>
+                <span>hosts:</span> {status.hosts_path || 'Определяется...'}
+              </div>
+            {/if}
           </div>
 
           <div class="hero-actions">
@@ -663,24 +883,18 @@
               {/if}
             </button>
 
-            <button class="btn-action secondary" disabled={isApplying} on:click={handleApplyManual}>
+            <button class="btn-action secondary" disabled={isApplying || isScanning} on:click={handleApplyManual}>
               <span>Применить</span>
             </button>
 
-            {#if status.patched_count > 0}
-              <button class="btn-action secondary" disabled={isVerifying} on:click={handleVerifyActive} title="Перепроверить текущие IP в hosts и обновить пинг">
-                {#if isVerifying}
-                  <span class="mini-spinner"></span>
-                  <span>Замер...</span>
-                {:else}
-                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
-                    <polyline points="20 6 9 17 4 12"></polyline>
-                  </svg>
-                  <span>Проверить пинг</span>
-                {/if}
+            {#if isScanning || isApplying}
+              <button class="btn-action danger" disabled={isCancelling} on:click={handleCancelProbe}>
+                <span>{isCancelling ? 'Отмена...' : 'Отменить'}</span>
               </button>
+            {/if}
 
-              <button class="btn-action danger" disabled={isApplying} on:click={handleClearHosts}>
+            {#if status.patched_count > 0}
+              <button class="btn-action danger" disabled={isApplying || isScanning} on:click={handleClearHosts}>
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
                   <polyline points="3 6 5 6 21 6"></polyline>
                   <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
@@ -688,100 +902,18 @@
                 <span>Откатить hosts</span>
               </button>
             {/if}
-
-            <button
-              class="btn-action secondary"
-              disabled={isDiagnosing || isApplying}
-              on:click={handleDiagnoseRoutes}
-              title="Проверить системный DNS-резолв (hosts), IPv6 и TLS-соединение для всех сервисов"
-            >
-              {#if isDiagnosing}
-                <span class="mini-spinner"></span>
-                <span>Диагностика...</span>
-              {:else}
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
-                  <circle cx="11" cy="11" r="8"></circle>
-                  <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
-                </svg>
-                <span>Диагностика DNS</span>
-              {/if}
-            </button>
           </div>
+
+          {#if isScanning || isApplying}
+            <div class="hero-progress-track" aria-hidden="true">
+              <div
+                class="hero-progress-fill"
+                class:indeterminate={probeProgress.total === 0}
+                style={probeProgress.total > 0 ? `width: ${progressPercent}%` : ''}
+              ></div>
+            </div>
+          {/if}
         </div>
-
-        {#if diagnosticResults.length > 0}
-          <section class="diag-panel" aria-label="Результаты диагностики DNS">
-            <div class="diag-header">
-              <div class="diag-title-group">
-                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
-                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
-                </svg>
-                <span class="diag-title">Диагностика DNS и маршрутов</span>
-                <span class="diag-summary">
-                  OK: {diagnosticResults.filter(d => d.status === 'ok').length} / {diagnosticResults.length}
-                </span>
-              </div>
-              <div class="diag-header-actions">
-                <button class="diag-refresh-btn" disabled={isDiagnosing} on:click={handleDiagnoseRoutes} title="Повторить диагностику">
-                  Повторить
-                </button>
-                <button class="icon-close" on:click={() => diagnosticResults = []} title="Скрыть панель">✕</button>
-              </div>
-            </div>
-
-            <div class="diag-list">
-              {#each diagnosticResults as diag}
-                <div class="diag-row status-{diag.status}">
-                  <div class="diag-row-top">
-                    <div class="diag-identity">
-                      <span class="diag-service">{getServiceName(diag.target)}</span>
-                      <span class="diag-domain">{diag.domain}</span>
-                    </div>
-
-                    <div class="diag-badges">
-                      <span class="diag-badge status-{diag.status}">{getDiagStatusLabel(diag.status)}</span>
-
-                      {#if diag.has_ipv6}
-                        <span class="diag-badge ipv6" title="Обнаружен IPv6-адрес: возможен обход правил hosts">
-                          IPv6
-                        </span>
-                      {/if}
-
-                      {#if diag.status !== 'disabled'}
-                        <span class="diag-badge" class:tls-ok={diag.tls_ok} class:tls-fail={!diag.tls_ok}>
-                          {diag.tls_ok ? 'TLS OK' : 'TLS FAIL'}
-                        </span>
-
-                        {#if diag.latency_ms > 0}
-                          <span class="diag-badge lat">{diag.latency_ms} ms</span>
-                        {/if}
-                      {/if}
-                    </div>
-                  </div>
-
-                  {#if diag.status !== 'disabled'}
-                    <div class="diag-ips">
-                      <div class="diag-ip-item">
-                        <span class="diag-ip-label">Ожидаемый IP (hosts):</span>
-                        <code class="diag-ip-val">{diag.expected_ip || '—'}</code>
-                      </div>
-                      <div class="diag-ip-item">
-                        <span class="diag-ip-label">Резолв системы:</span>
-                        <code class="diag-ip-val" class:mismatch={!diag.matches_hosts}>
-                          {diag.resolved_ips && diag.resolved_ips.length > 0 ? diag.resolved_ips.join(', ') : 'не разрешён'}
-                        </code>
-                      </div>
-                    </div>
-                  {/if}
-
-                  {#if diag.hint}
-                    <p class="diag-hint">{diag.hint}</p>
-                  {/if}
-                </div>
-              {/each}
-            </div>
-          </section>
-        {/if}
 
         <!-- Filter toggle for selectors -->
         <div class="routes-filter-row">
@@ -797,7 +929,7 @@
             <div class="service-card" class:disabled={!targetEnabled[srv.id]}>
               <div class="service-lead">
                 <label class="custom-checkbox">
-                  <input type="checkbox" bind:checked={targetEnabled[srv.id]} />
+                  <input type="checkbox" bind:checked={targetEnabled[srv.id]} on:change={saveTargetEnabled} />
                   <span class="checkmark"></span>
                 </label>
 
@@ -814,12 +946,16 @@
                   <div class="current-route-info">
                     {#if status.routes && status.routes[srv.id] && status.routes[srv.id].enabled && status.routes[srv.id].ip}
                       <span class="route-ip">{status.routes[srv.id].ip}</span>
-                      <span class="sep">•</span>
+                      <span class="sep">|</span>
                       <span class="route-prov">{status.routes[srv.id].provider_name || 'Smart DNS'}</span>
                       {#if status.routes[srv.id].latency_ms > 0}
-                        <span class="sep">•</span>
+                        <span class="sep">|</span>
                         <span class="route-lat">{status.routes[srv.id].latency_ms} ms</span>
                       {/if}
+                    {:else if status.failed_targets?.[srv.id] || status.routes?.[srv.id]?.error}
+                      <span class="route-error-badge">
+                        {status.failed_targets?.[srv.id] || status.routes?.[srv.id]?.error || 'Нет подходящих DNS'}
+                      </span>
                     {:else}
                       <span class="route-inactive">Маршрутизация выключена (прямое соединение)</span>
                     {/if}
@@ -834,6 +970,12 @@
                   <option value="auto">
                     Авто (лучший: {bestGlobalByService[srv.id]?.provider_name ? `${bestGlobalByService[srv.id]?.provider_name} — ${bestGlobalByService[srv.id]?.latency_ms} ms` : 'будет подобран'})
                   </option>
+
+                  {#if targetProvider[srv.id] && targetProvider[srv.id] !== 'auto' && !isProviderInMainOptions(targetProvider[srv.id], srv.id, providers, probeMatrix, hideBrokenInSelectors)}
+                    <option value={targetProvider[srv.id]}>
+                      {getFallbackProviderLabel(targetProvider[srv.id], srv.id, providers, status, probeMatrix)}
+                    </option>
+                  {/if}
 
                   <optgroup label="Рабочие серверы">
                     {#each providers as prov}
@@ -852,7 +994,7 @@
                     <optgroup label="Недоступные для этого сервиса">
                       {#each providers as prov}
                         {#if prov.enabled && probeMatrix[`${prov.id}:${srv.id}`] && !probeMatrix[`${prov.id}:${srv.id}`].is_clean}
-                          <option value={prov.id} disabled>
+                          <option value={prov.id} disabled={targetProvider[srv.id] !== prov.id}>
                             {prov.name} — недоступен ({probeMatrix[`${prov.id}:${srv.id}`].reason || 'ошибка'})
                           </option>
                         {/if}
@@ -912,14 +1054,14 @@
         <div class="view-toolbar">
           <div class="toolbar-info">
             <h2>Доступные DNS-шлюзы</h2>
-            <p>Ранжирование по покрытию сервисов и среднему пингу</p>
+            <p>Ранжирование по покрытию выбранных сервисов и среднему пингу</p>
           </div>
           <div class="toolbar-controls">
             <label class="toggle-label">
               <input type="checkbox" bind:checked={hideBrokenServers} />
               <span>Скрыть нерабочие{#if hiddenServersCount > 0} ({hiddenServersCount}){/if}</span>
             </label>
-            <button class="btn-action secondary" disabled={isSyncingCatalog} on:click={handleSyncCatalog} title="Обновить пул серверов из онлайн-каталога dns.quic.best">
+            <button class="btn-action secondary" disabled={isSyncingCatalog || isScanning} on:click={handleSyncCatalog} title="Обновить пул серверов из онлайн-каталога dns.quic.best">
               {#if isSyncingCatalog}
                 <span class="mini-spinner"></span>
                 <span>Обновление...</span>
@@ -932,7 +1074,12 @@
                 <span>Обновить из сети</span>
               {/if}
             </button>
-            <button class="btn-primary" disabled={isScanning} on:click={handleTestAll}>
+            <button
+              class="btn-primary"
+              disabled={isScanning || isApplying || selectedServerTargets.length === 0}
+              on:click={handleTestAll}
+              title={selectedServerTargets.length === 0 ? 'Выберите хотя бы один сервис для замера' : 'Замерить пинг по выбранным сервисам'}
+            >
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" class:rotating={isScanning}>
                 <polyline points="23 4 23 10 17 10"></polyline>
                 <polyline points="1 20 1 14 7 14"></polyline>
@@ -940,12 +1087,81 @@
               </svg>
               <span>{isScanning ? 'Замер пинга...' : 'Замерить пинг всех'}</span>
             </button>
+            {#if isScanning}
+              <button class="btn-action danger" disabled={isCancelling} on:click={handleCancelProbe}>
+                <span>{isCancelling ? 'Отмена...' : 'Отменить'}</span>
+              </button>
+            {/if}
           </div>
         </div>
+
+        <!-- Target Filter Chips -->
+        <div class="target-filter-bar">
+          <span class="filter-bar-label">Сервисы для теста:</span>
+          <div class="target-chips">
+            {#each ALL_SERVICES as s}
+              <button
+                type="button"
+                class="target-chip"
+                class:active={selectedServerTargets.includes(s.id)}
+                disabled={isScanning}
+                on:click={() => toggleServerTestTarget(s.id)}
+                title={s.name}
+              >
+                {s.shortName}
+              </button>
+            {/each}
+            {#if selectedServerTargets.length < ALL_SERVICES.length}
+              <button
+                type="button"
+                class="target-chip reset"
+                disabled={isScanning}
+                on:click={selectAllServerTestTargets}
+                title="Выбрать все сервисы"
+              >
+                Все
+              </button>
+            {/if}
+          </div>
+        </div>
+
+        {#if isScanning}
+          <div class="scan-progress-box">
+            <div class="scan-progress-info">
+              <span>
+                {#if probeProgress.total > 0}
+                  {probeProgress.done} / {probeProgress.total}{#if probeProgress.current_name} — {probeProgress.current_name}{/if}
+                {:else}
+                  Инициализация замера...
+                {/if}
+              </span>
+              {#if probeProgress.total > 0}
+                <span class="scan-progress-pct">{progressPercent}%</span>
+              {/if}
+            </div>
+            <div class="scan-progress-track">
+              <div
+                class="scan-progress-fill"
+                class:indeterminate={probeProgress.total === 0}
+                style={probeProgress.total > 0 ? `width: ${progressPercent}%` : ''}
+              ></div>
+            </div>
+          </div>
+        {/if}
 
         <div class="provider-list">
           {#each filteredProviders as prov}
             <div class="provider-row" class:is-disabled={!prov.enabled}>
+              <label class="custom-checkbox provider-enable-cb" title={prov.enabled ? 'Отключить сервер' : 'Включить сервер'}>
+                <input
+                  type="checkbox"
+                  checked={prov.enabled}
+                  disabled={isScanning || isApplying}
+                  on:change={() => handleToggleProvider(prov.id, prov.enabled)}
+                />
+                <span class="checkmark"></span>
+              </label>
+
               <div class="provider-lead">
                 <div class="provider-title">
                   <span class="provider-name">{prov.name}</span>
@@ -958,43 +1174,45 @@
                   {/if}
 
                   <!-- Coverage Badge -->
-                  {#if serverStats[prov.id] && serverStats[prov.id].tested}
+                  {#if activeServerServices.length > 0 && serverStats[prov.id] && serverStats[prov.id].tested}
                     <span
                       class="coverage-badge"
-                      class:full={serverStats[prov.id].workingCount >= ALL_SERVICES.length - 2}
-                      class:partial={serverStats[prov.id].workingCount > 0 && serverStats[prov.id].workingCount < ALL_SERVICES.length - 2}
+                      class:full={serverStats[prov.id].workingCount === activeServerServices.length}
+                      class:partial={serverStats[prov.id].workingCount > 0 && serverStats[prov.id].workingCount < activeServerServices.length}
                       class:none={serverStats[prov.id].workingCount === 0}
                     >
-                      {serverStats[prov.id].workingCount}/{ALL_SERVICES.length} сервисов
+                      {serverStats[prov.id].workingCount}/{activeServerServices.length} сервисов
                     </span>
                   {/if}
                 </div>
 
                 <span class="provider-endpoint">{prov.endpoint}</span>
 
-                <!-- Service Badges -->
-                <div class="service-badges">
-                  {#each ALL_SERVICES as s}
-                    <span
-                      class="s-badge"
-                      class:ok={probeMatrix[`${prov.id}:${s.id}`]?.is_clean}
-                      class:fail={probeMatrix[`${prov.id}:${s.id}`] && !probeMatrix[`${prov.id}:${s.id}`]?.is_clean}
-                      class:pending={probingProviders.has(prov.id)}
-                      title={`${s.name}: ${probeMatrix[`${prov.id}:${s.id}`]?.reason || (probingProviders.has(prov.id) ? 'Замер...' : 'Не проверен')}`}
-                    >
-                      {s.id.slice(0, 3).toUpperCase()}: 
-                      {#if probingProviders.has(prov.id)}
-                        ...
-                      {:else if probeMatrix[`${prov.id}:${s.id}`]?.is_clean}
-                        {probeMatrix[`${prov.id}:${s.id}`].latency_ms}ms
-                      {:else if probeMatrix[`${prov.id}:${s.id}`]}
-                        ✗
-                      {:else}
-                        -
-                      {/if}
-                    </span>
-                  {/each}
-                </div>
+                <!-- Service Badges (filtered by selectedServerTargets) -->
+                {#if activeServerServices.length > 0}
+                  <div class="service-badges">
+                    {#each activeServerServices as s}
+                      <span
+                        class="s-badge"
+                        class:ok={probeMatrix[`${prov.id}:${s.id}`]?.is_clean}
+                        class:fail={probeMatrix[`${prov.id}:${s.id}`] && !probeMatrix[`${prov.id}:${s.id}`]?.is_clean}
+                        class:pending={probingProviders.has(prov.id)}
+                        title={`${s.name}: ${probeMatrix[`${prov.id}:${s.id}`]?.reason || (probingProviders.has(prov.id) ? 'Замер...' : 'Не проверен')}`}
+                      >
+                        {s.id.slice(0, 3).toUpperCase()}:
+                        {#if probingProviders.has(prov.id)}
+                          ...
+                        {:else if probeMatrix[`${prov.id}:${s.id}`]?.is_clean}
+                          {probeMatrix[`${prov.id}:${s.id}`].latency_ms}ms
+                        {:else if probeMatrix[`${prov.id}:${s.id}`]}
+                          ×
+                        {:else}
+                          -
+                        {/if}
+                      </span>
+                    {/each}
+                  </div>
+                {/if}
               </div>
 
               <div class="provider-meta">
@@ -1007,9 +1225,9 @@
                   <div class="latency-container" title={`Средний пинг рабочих сервисов: ${serverStats[prov.id].avgLat} ms (мин: ${serverStats[prov.id].minLat} ms)`}>
                     <span
                       class="latency-badge"
-                      class:fast={serverStats[prov.id].workingCount >= 3 && serverStats[prov.id].avgLat < 100}
-                      class:med={serverStats[prov.id].workingCount >= 3 && serverStats[prov.id].avgLat >= 100}
-                      class:warn={serverStats[prov.id].workingCount < 3}
+                      class:fast={serverStats[prov.id].workingCount >= Math.min(3, activeServerServices.length) && serverStats[prov.id].avgLat < 100}
+                      class:med={serverStats[prov.id].workingCount >= Math.min(3, activeServerServices.length) && serverStats[prov.id].avgLat >= 100}
+                      class:warn={serverStats[prov.id].workingCount < Math.min(3, activeServerServices.length)}
                     >
                       ~{serverStats[prov.id].avgLat} ms
                     </span>
@@ -1022,7 +1240,7 @@
 
                 <button
                   class="btn-apply-all"
-                  disabled={isApplying || !prov.enabled}
+                  disabled={isApplying || isScanning || !prov.enabled}
                   on:click={() => handleApplyProviderToAll(prov.id)}
                   title="Назначить этот сервер для всех активных сервисов и записать hosts"
                 >
@@ -1048,14 +1266,13 @@
                   </svg>
                 </button>
 
-                {#if prov.is_custom}
-                  <button class="btn-del" on:click={() => handleRemove(prov.id)} title="Удалить">
-                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
-                      <polyline points="3 6 5 6 21 6"></polyline>
-                      <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
-                    </svg>
-                  </button>
-                {/if}
+                <!-- Delete Server Button (available for any provider) -->
+                <button class="btn-del" disabled={isScanning || isApplying} on:click={() => handleRemove(prov.id)} title="Удалить сервер">
+                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+                    <polyline points="3 6 5 6 21 6"></polyline>
+                    <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+                  </svg>
+                </button>
               </div>
             </div>
           {/each}
@@ -1071,10 +1288,10 @@
             <p>Управление пользовательскими резолверами и системными параметрами</p>
           </div>
           <div class="toolbar-controls">
-            <button class="btn-action secondary" disabled={isSyncingCatalog} on:click={handleSyncCatalog}>
+            <button class="btn-action secondary" disabled={isSyncingCatalog || isScanning} on:click={handleSyncCatalog}>
               <span>Синхронизировать с онлайн-каталогом</span>
             </button>
-            <button class="btn-action danger" on:click={handleResetProviders}>
+            <button class="btn-action danger" disabled={isScanning || isApplying} on:click={handleResetProviders}>
               <span>Сбросить к заводским</span>
             </button>
           </div>
@@ -1124,7 +1341,12 @@
       <div class="modal-content">
         <div class="modal-header">
           <span class="modal-title">Редактирование сервера</span>
-          <button class="icon-close" on:click={closeEditModal}>✕</button>
+          <button class="icon-close" on:click={closeEditModal} aria-label="Закрыть">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+              <line x1="18" y1="6" x2="6" y2="18"></line>
+              <line x1="6" y1="6" x2="18" y2="18"></line>
+            </svg>
+          </button>
         </div>
 
         <div class="modal-body">
@@ -1288,7 +1510,10 @@
     margin-left: auto;
     color: inherit;
     opacity: 0.7;
-    font-size: 14px;
+    padding: 2px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
   }
   .icon-close:hover { opacity: 1; }
 
@@ -1302,6 +1527,8 @@
 
   /* Status Hero */
   .status-hero {
+    position: relative;
+    overflow: hidden;
     background-color: var(--bg-surface);
     border: 1px solid var(--border);
     border-radius: 12px;
@@ -1311,6 +1538,11 @@
     align-items: center;
     margin-bottom: 14px;
     gap: 16px;
+  }
+
+  .hero-left {
+    min-width: 0;
+    flex: 1;
   }
 
   .hero-title-row {
@@ -1323,6 +1555,7 @@
   .status-indicator {
     width: 10px;
     height: 10px;
+    flex-shrink: 0;
     border-radius: 50%;
     background-color: var(--text-muted);
   }
@@ -1338,18 +1571,53 @@
     color: var(--text-primary);
   }
 
-  .hero-path {
+  .hero-subline {
+    height: 18px;
+    line-height: 18px;
     font-size: 12px;
-    color: var(--text-muted);
-    font-family: monospace;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    max-width: 380px;
+  }
+
+  .hero-path {
+    color: var(--text-muted);
+    font-family: monospace;
   }
 
   .hero-path span {
     color: var(--text-secondary);
+  }
+
+  .hero-progress-text {
+    color: var(--primary-hover);
+    font-weight: 500;
+  }
+
+  .hero-progress-track {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 3px;
+    background-color: rgba(59, 130, 246, 0.14);
+    overflow: hidden;
+  }
+
+  .hero-progress-fill {
+    height: 100%;
+    background-color: var(--primary);
+    transition: width 0.2s ease;
+  }
+
+  .hero-progress-fill.indeterminate {
+    width: 35%;
+    animation: indeterminateSlide 1.2s ease-in-out infinite;
+  }
+
+  @keyframes indeterminateSlide {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(380%); }
   }
 
   .hero-actions {
@@ -1357,12 +1625,14 @@
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
+    flex-shrink: 0;
   }
 
   .btn-action {
-    padding: 8px 14px;
+    padding: 8px 13px;
     font-size: 13px;
     border-radius: 8px;
+    white-space: nowrap;
   }
 
   .btn-action.primary {
@@ -1546,6 +1816,18 @@
     font-style: italic;
   }
 
+  .route-error-badge {
+    display: inline-flex;
+    align-items: center;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--danger);
+    background-color: var(--danger-bg);
+    border: 1px solid rgba(239, 68, 68, 0.25);
+    padding: 2px 8px;
+    border-radius: 5px;
+  }
+
   .sep {
     color: var(--border);
   }
@@ -1651,7 +1933,7 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
-    margin-bottom: 16px;
+    margin-bottom: 12px;
     gap: 14px;
     flex-wrap: wrap;
   }
@@ -1659,7 +1941,8 @@
   .toolbar-controls {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 10px;
+    flex-wrap: wrap;
   }
 
   .toggle-label {
@@ -1687,8 +1970,107 @@
     color: #fff;
     padding: 8px 16px;
     font-size: 13px;
+    white-space: nowrap;
   }
   .btn-primary:hover { background-color: var(--primary-hover); }
+
+  /* Target Filter Bar */
+  .target-filter-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 14px;
+    margin-bottom: 12px;
+  }
+
+  .filter-bar-label {
+    font-size: 12px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .target-chips {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .target-chip {
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 500;
+    border-radius: 6px;
+    background-color: var(--bg-card);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+  }
+
+  .target-chip:hover {
+    color: var(--text-primary);
+    border-color: var(--primary);
+  }
+
+  .target-chip.active {
+    background-color: var(--primary-glow);
+    border-color: var(--primary);
+    color: var(--primary-hover);
+    font-weight: 600;
+  }
+
+  .target-chip.reset {
+    border-style: dashed;
+    color: var(--text-muted);
+  }
+
+  /* Scan Progress Box */
+  .scan-progress-box {
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 14px;
+    margin-bottom: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .scan-progress-info {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    font-size: 12px;
+    color: var(--primary-hover);
+    font-weight: 500;
+  }
+
+  .scan-progress-pct {
+    font-family: monospace;
+    color: var(--text-secondary);
+  }
+
+  .scan-progress-track {
+    height: 4px;
+    border-radius: 2px;
+    background-color: rgba(59, 130, 246, 0.14);
+    overflow: hidden;
+  }
+
+  .scan-progress-fill {
+    height: 100%;
+    background-color: var(--primary);
+    transition: width 0.2s ease;
+  }
+
+  .scan-progress-fill.indeterminate {
+    width: 35%;
+    animation: indeterminateSlide 1.2s ease-in-out infinite;
+  }
 
   /* Providers List */
   .provider-list {
@@ -1705,7 +2087,7 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
-    gap: 16px;
+    gap: 14px;
     transition: all 0.15s ease;
   }
 
@@ -1713,11 +2095,17 @@
     opacity: 0.55;
   }
 
+  .provider-enable-cb {
+    flex-shrink: 0;
+    margin-top: 0;
+  }
+
   .provider-lead {
     display: flex;
     flex-direction: column;
     gap: 4px;
     flex: 1;
+    min-width: 0;
   }
 
   .provider-title {
@@ -1786,6 +2174,9 @@
     font-size: 12px;
     color: var(--text-muted);
     font-family: monospace;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .service-badges {
@@ -1823,7 +2214,9 @@
   .provider-meta {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
+    flex-shrink: 0;
+    flex-wrap: wrap;
   }
 
   .badge-probing {
@@ -1963,225 +2356,6 @@
     padding-top: 18px;
   }
 
-  /* DNS Diagnostics Panel */
-  .diag-panel {
-    background-color: var(--bg-surface);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 14px 18px;
-    margin-bottom: 16px;
-    max-width: 100%;
-    overflow: hidden;
-  }
-
-  .diag-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 12px;
-    margin-bottom: 12px;
-    flex-wrap: wrap;
-  }
-
-  .diag-title-group {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    color: var(--text-primary);
-    min-width: 0;
-  }
-
-  .diag-title {
-    font-size: 14px;
-    font-weight: 600;
-  }
-
-  .diag-summary {
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--text-secondary);
-    background-color: var(--bg-card);
-    border: 1px solid var(--border);
-    padding: 2px 8px;
-    border-radius: 10px;
-  }
-
-  .diag-header-actions {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-
-  .diag-refresh-btn {
-    font-size: 12px;
-    color: var(--text-secondary);
-    background-color: var(--bg-card);
-    border: 1px solid var(--border);
-    padding: 4px 10px;
-    border-radius: 6px;
-  }
-  .diag-refresh-btn:hover {
-    color: var(--text-primary);
-    background-color: var(--bg-surface-hover);
-  }
-
-  .diag-list {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .diag-row {
-    background-color: var(--bg-card);
-    border: 1px solid var(--border);
-    border-left-width: 3px;
-    border-radius: 8px;
-    padding: 10px 14px;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    min-width: 0;
-  }
-
-  .diag-row.status-ok {
-    border-left-color: var(--success);
-  }
-  .diag-row.status-warning {
-    border-left-color: var(--warning);
-  }
-  .diag-row.status-error {
-    border-left-color: var(--danger);
-  }
-  .diag-row.status-disabled {
-    border-left-color: var(--text-muted);
-    opacity: 0.72;
-  }
-
-  .diag-row-top {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-
-  .diag-identity {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    min-width: 0;
-  }
-
-  .diag-service {
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
-  .diag-domain {
-    font-size: 12px;
-    font-family: monospace;
-    color: var(--text-muted);
-    overflow-wrap: anywhere;
-  }
-
-  .diag-badges {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
-
-  .diag-badge {
-    font-size: 10px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.3px;
-    padding: 2px 7px;
-    border-radius: 4px;
-  }
-
-  .diag-badge.status-ok {
-    background-color: var(--success-bg);
-    color: var(--success);
-  }
-  .diag-badge.status-warning {
-    background-color: var(--warning-bg);
-    color: var(--warning);
-  }
-  .diag-badge.status-error {
-    background-color: var(--danger-bg);
-    color: var(--danger);
-  }
-  .diag-badge.status-disabled {
-    background-color: var(--bg-surface);
-    color: var(--text-muted);
-  }
-
-  .diag-badge.ipv6 {
-    background-color: rgba(245, 158, 11, 0.16);
-    color: var(--warning);
-    border: 1px solid rgba(245, 158, 11, 0.3);
-  }
-
-  .diag-badge.tls-ok {
-    background-color: var(--success-bg);
-    color: var(--success);
-  }
-
-  .diag-badge.tls-fail {
-    background-color: var(--danger-bg);
-    color: var(--danger);
-  }
-
-  .diag-badge.lat {
-    background-color: var(--bg-surface);
-    color: var(--text-secondary);
-    text-transform: none;
-  }
-
-  .diag-ips {
-    display: flex;
-    align-items: center;
-    gap: 16px;
-    flex-wrap: wrap;
-    font-size: 12px;
-  }
-
-  .diag-ip-item {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-    min-width: 0;
-  }
-
-  .diag-ip-label {
-    color: var(--text-muted);
-  }
-
-  .diag-ip-val {
-    font-family: monospace;
-    font-size: 11px;
-    color: var(--primary-hover);
-    background-color: var(--bg-surface);
-    padding: 2px 6px;
-    border-radius: 4px;
-    overflow-wrap: anywhere;
-  }
-
-  .diag-ip-val.mismatch {
-    color: var(--warning);
-  }
-
-  .diag-hint {
-    font-size: 12px;
-    color: var(--text-secondary);
-    line-height: 1.45;
-    overflow-wrap: anywhere;
-  }
-
   @media (max-width: 680px) {
     .add-grid {
       grid-template-columns: 1fr;
@@ -2197,6 +2371,13 @@
     .service-selector {
       min-width: 0;
       width: 100%;
+    }
+    .provider-row {
+      flex-wrap: wrap;
+    }
+    .provider-meta {
+      width: 100%;
+      justify-content: flex-end;
     }
   }
 </style>

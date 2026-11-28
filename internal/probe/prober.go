@@ -1,6 +1,7 @@
 package probe
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net"
@@ -27,36 +28,103 @@ func NewProber(timeout time.Duration) *Prober {
 // ProbeTargetIP executes deep validation of an IP for a single concrete AI target,
 // precisely measuring its own round-trip time.
 func (p *Prober) ProbeTargetIP(ip string, target domain.ServiceTarget) domain.ProbeResult {
+	return p.ProbeTargetIPCtx(context.Background(), ip, target)
+}
+
+// ReasonCancelled is reported for probes interrupted by context cancellation.
+const ReasonCancelled = "Проверка отменена"
+
+// ProbeTargetIPCtx is the context-aware variant of ProbeTargetIP. Cancelling ctx
+// aborts in-flight dials, TLS handshakes and reads immediately.
+func (p *Prober) ProbeTargetIPCtx(ctx context.Context, ip string, target domain.ServiceTarget) domain.ProbeResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	res := domain.ProbeResult{
 		IP:     ip,
 		Target: target,
+	}
+	if ctx.Err() != nil {
+		res.Reason = ReasonCancelled
+		res.LatencyMs = 9999
+		return res
 	}
 
 	start := time.Now()
 
 	switch target {
 	case domain.TargetGemini:
-		res.IsClean, res.Reason = p.checkGemini(ip)
+		res.IsClean, res.Reason = p.checkGemini(ctx, ip)
 	case domain.TargetClaude:
-		res.IsClean, res.Reason = p.checkClaude(ip)
+		res.IsClean, res.Reason = p.checkClaude(ctx, ip)
 	case domain.TargetChatGPT:
-		res.IsClean, res.Reason = p.checkChatGPT(ip)
+		res.IsClean, res.Reason = p.checkChatGPT(ctx, ip)
 	case domain.TargetAntigravity:
-		res.IsClean, res.Reason = p.checkAntigravity(ip)
+		res.IsClean, res.Reason = p.checkAntigravity(ctx, ip)
 	case domain.TargetCursor:
-		res.IsClean, res.Reason = p.checkCursor(ip)
+		res.IsClean, res.Reason = p.checkCursor(ctx, ip)
 	case domain.TargetCopilot:
-		res.IsClean, res.Reason = p.checkCopilot(ip)
+		res.IsClean, res.Reason = p.checkCopilot(ctx, ip)
 	case domain.TargetWindsurf:
-		res.IsClean, res.Reason = p.checkWindsurf(ip)
+		res.IsClean, res.Reason = p.checkWindsurf(ctx, ip)
 	case domain.TargetGrok:
-		res.IsClean, res.Reason = p.checkGrok(ip)
+		res.IsClean, res.Reason = p.checkGrok(ctx, ip)
 	default:
-		res.IsClean, res.Reason = p.checkGemini(ip)
+		res.IsClean, res.Reason = p.checkGemini(ctx, ip)
 	}
 
 	res.LatencyMs = time.Since(start).Milliseconds()
+	if ctx.Err() != nil {
+		res.IsClean = false
+		res.Reason = ReasonCancelled
+	}
 	return res
+}
+
+// ctxConn closes the underlying connection as soon as its context is cancelled,
+// unblocking any pending Read/Write. Close detaches the context hook.
+type ctxConn struct {
+	net.Conn
+	stop func() bool
+}
+
+func (c *ctxConn) Close() error {
+	c.stop()
+	return c.Conn.Close()
+}
+
+// dialCtx dials ip:443 honouring both p.Timeout and ctx cancellation.
+func (p *Prober) dialCtx(ctx context.Context, ip string) (net.Conn, error) {
+	d := &net.Dialer{Timeout: p.Timeout}
+	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ip, "443"))
+	if err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	return &ctxConn{Conn: conn, stop: stop}, nil
+}
+
+// resolveViaProviderCtx runs ResolveViaProvider but returns as soon as ctx is
+// cancelled (the underlying lookup is bounded by timeout and finishes on its own).
+func resolveViaProviderCtx(ctx context.Context, prov domain.Provider, domainName string, timeout time.Duration) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	type result struct {
+		ips []string
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		ips, err := ResolveViaProvider(prov, domainName, timeout)
+		ch <- result{ips, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.ips, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // ProbeIPTargets executes parallel checks of a single IP for multiple targets.
@@ -121,8 +189,8 @@ func (p *Prober) ProbeIP(ip string, target domain.ServiceTarget) domain.ProbeRes
 	return summary
 }
 
-func (p *Prober) checkGemini(ip string) (bool, string) {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, "443"), p.Timeout)
+func (p *Prober) checkGemini(ctx context.Context, ip string) (bool, string) {
+	conn, err := p.dialCtx(ctx, ip)
 	if err != nil {
 		return false, fmt.Sprintf("TCP Timeout (%v)", err)
 	}
@@ -135,7 +203,7 @@ func (p *Prober) checkGemini(ip string) (bool, string) {
 	tlsConn := tls.Client(conn, tlsConfig)
 	_ = tlsConn.SetDeadline(time.Now().Add(p.Timeout))
 
-	if err := tlsConn.Handshake(); err != nil {
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		return false, "TLS Invalid (Not authentic Google cert)"
 	}
 	defer tlsConn.Close()
@@ -185,8 +253,8 @@ func (p *Prober) checkGemini(ip string) (bool, string) {
 	return true, "Clean Gemini Gateway"
 }
 
-func (p *Prober) checkClaude(ip string) (bool, string) {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, "443"), p.Timeout)
+func (p *Prober) checkClaude(ctx context.Context, ip string) (bool, string) {
+	conn, err := p.dialCtx(ctx, ip)
 	if err != nil {
 		return false, "TCP Timeout"
 	}
@@ -194,7 +262,7 @@ func (p *Prober) checkClaude(ip string) (bool, string) {
 
 	tlsConn := tls.Client(conn, &tls.Config{ServerName: "claude.ai"})
 	_ = tlsConn.SetDeadline(time.Now().Add(p.Timeout))
-	if err := tlsConn.Handshake(); err != nil {
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		return false, "TLS Invalid (Not Claude cert)"
 	}
 	defer tlsConn.Close()
@@ -234,8 +302,8 @@ func (p *Prober) checkClaude(ip string) (bool, string) {
 	return false, "Non-Cloudflare Response"
 }
 
-func (p *Prober) checkChatGPT(ip string) (bool, string) {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, "443"), p.Timeout)
+func (p *Prober) checkChatGPT(ctx context.Context, ip string) (bool, string) {
+	conn, err := p.dialCtx(ctx, ip)
 	if err != nil {
 		return false, "TCP Timeout"
 	}
@@ -243,7 +311,7 @@ func (p *Prober) checkChatGPT(ip string) (bool, string) {
 
 	tlsConn := tls.Client(conn, &tls.Config{ServerName: "chatgpt.com"})
 	_ = tlsConn.SetDeadline(time.Now().Add(p.Timeout))
-	if err := tlsConn.Handshake(); err != nil {
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		return false, "TLS Invalid (Not ChatGPT cert)"
 	}
 	defer tlsConn.Close()
@@ -283,8 +351,8 @@ func (p *Prober) checkChatGPT(ip string) (bool, string) {
 	return false, "Non-OpenAI Gateway"
 }
 
-func (p *Prober) checkAntigravity(ip string) (bool, string) {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, "443"), p.Timeout)
+func (p *Prober) checkAntigravity(ctx context.Context, ip string) (bool, string) {
+	conn, err := p.dialCtx(ctx, ip)
 	if err != nil {
 		return false, "TCP Timeout"
 	}
@@ -292,7 +360,7 @@ func (p *Prober) checkAntigravity(ip string) (bool, string) {
 
 	tlsConn := tls.Client(conn, &tls.Config{ServerName: "daily-cloudcode-pa.googleapis.com"})
 	_ = tlsConn.SetDeadline(time.Now().Add(p.Timeout))
-	if err := tlsConn.Handshake(); err != nil {
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		return false, "TLS Invalid (Not Google CloudCode cert)"
 	}
 	defer tlsConn.Close()
@@ -325,8 +393,8 @@ func (p *Prober) checkAntigravity(ip string) (bool, string) {
 	return false, "CloudCode endpoint rejected or filtered"
 }
 
-func (p *Prober) checkCursor(ip string) (bool, string) {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, "443"), p.Timeout)
+func (p *Prober) checkCursor(ctx context.Context, ip string) (bool, string) {
+	conn, err := p.dialCtx(ctx, ip)
 	if err != nil {
 		return false, "TCP Timeout"
 	}
@@ -334,7 +402,7 @@ func (p *Prober) checkCursor(ip string) (bool, string) {
 
 	tlsConn := tls.Client(conn, &tls.Config{ServerName: "cursor.com"})
 	_ = tlsConn.SetDeadline(time.Now().Add(p.Timeout))
-	if err := tlsConn.Handshake(); err != nil {
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		return false, "TLS Invalid (Not Cursor cert)"
 	}
 	defer tlsConn.Close()
@@ -374,10 +442,10 @@ func (p *Prober) checkCursor(ip string) (bool, string) {
 	return false, "Non-Cursor Gateway"
 }
 
-func (p *Prober) checkCopilot(ip string) (bool, string) {
+func (p *Prober) checkCopilot(ctx context.Context, ip string) (bool, string) {
 	const host = "api.githubcopilot.com"
 	req := "GET /_ping HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: GitHubCopilotChat/0.22.0\r\nAccept: */*\r\nConnection: close\r\n\r\n"
-	resp, fail := p.tlsExchange(ip, host, req, "GitHub Copilot", 8*1024)
+	resp, fail := p.tlsExchangeCtx(ctx, ip, host, req, "GitHub Copilot", 8*1024)
 	if fail != "" {
 		return false, fail
 	}
@@ -413,10 +481,10 @@ func classifyCopilot(resp string) (bool, string) {
 	return false, fmt.Sprintf("GitHub Copilot upstream error (HTTP %d)", status)
 }
 
-func (p *Prober) checkWindsurf(ip string) (bool, string) {
+func (p *Prober) checkWindsurf(ctx context.Context, ip string) (bool, string) {
 	const host = "windsurf.com"
 	req := "GET / HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)\r\nAccept: text/html\r\nConnection: close\r\n\r\n"
-	resp, fail := p.tlsExchange(ip, host, req, "Windsurf", 16*1024)
+	resp, fail := p.tlsExchangeCtx(ctx, ip, host, req, "Windsurf", 16*1024)
 	if fail != "" {
 		return false, fail
 	}
@@ -450,10 +518,10 @@ func classifyWindsurf(resp string) (bool, string) {
 	return false, "Non-Windsurf Gateway"
 }
 
-func (p *Prober) checkGrok(ip string) (bool, string) {
+func (p *Prober) checkGrok(ctx context.Context, ip string) (bool, string) {
 	const host = "grok.com"
 	req := "GET / HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36\r\nAccept: text/html\r\nConnection: close\r\n\r\n"
-	resp, fail := p.tlsExchange(ip, host, req, "Grok", 16*1024)
+	resp, fail := p.tlsExchangeCtx(ctx, ip, host, req, "Grok", 16*1024)
 	if fail != "" {
 		return false, fail
 	}
@@ -492,8 +560,8 @@ func classifyGrok(resp string) (bool, string) {
 // valid for serverName (no InsecureSkipVerify), sends rawReq and returns the
 // lowercased response (headers plus up to limit bytes in total). A non-empty
 // failure reason is returned when any stage fails.
-func (p *Prober) tlsExchange(ip, serverName, rawReq, certLabel string, limit int) (string, string) {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, "443"), p.Timeout)
+func (p *Prober) tlsExchangeCtx(ctx context.Context, ip, serverName, rawReq, certLabel string, limit int) (string, string) {
+	conn, err := p.dialCtx(ctx, ip)
 	if err != nil {
 		return "", "TCP Timeout"
 	}
@@ -501,7 +569,7 @@ func (p *Prober) tlsExchange(ip, serverName, rawReq, certLabel string, limit int
 
 	tlsConn := tls.Client(conn, &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12})
 	_ = tlsConn.SetDeadline(time.Now().Add(p.Timeout))
-	if err := tlsConn.Handshake(); err != nil {
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		return "", fmt.Sprintf("TLS Invalid (Not %s cert)", certLabel)
 	}
 	defer tlsConn.Close()
@@ -637,12 +705,35 @@ func RepresentativeDomain(target domain.ServiceTarget) string {
 
 // ProbeAllProvidersStream probes each provider concurrently and invokes onProviderDone
 // as soon as each provider finishes benchmarking. Limits global network probe concurrency.
+// Backward-compatible wrapper around ProbeAllProvidersStreamCtx without cancellation.
 func (p *Prober) ProbeAllProvidersStream(
 	providersList []domain.Provider,
 	targets []domain.ServiceTarget,
 	onProviderStart func(provID string),
 	onProviderDone func(provID string, results []domain.ProbeResult),
 ) []domain.ProbeResult {
+	var onStart func(provID, provName string)
+	if onProviderStart != nil {
+		onStart = func(provID, _ string) { onProviderStart(provID) }
+	}
+	return p.ProbeAllProvidersStreamCtx(context.Background(), providersList, targets, onStart, onProviderDone)
+}
+
+// ProbeAllProvidersStreamCtx is the context-aware variant of ProbeAllProvidersStream.
+// Cancelling ctx stops probing immediately: no new providers are started, pending
+// DNS lookups and probe sockets are abandoned, and onProviderDone is NOT invoked
+// for providers interrupted by cancellation. The returned slice contains only
+// results of providers that completed before cancellation.
+func (p *Prober) ProbeAllProvidersStreamCtx(
+	ctx context.Context,
+	providersList []domain.Provider,
+	targets []domain.ServiceTarget,
+	onProviderStart func(provID, provName string),
+	onProviderDone func(provID string, results []domain.ProbeResult),
+) []domain.ProbeResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if len(targets) == 0 {
 		targets = domain.AllServiceTargets
 	}
@@ -655,12 +746,15 @@ func (p *Prober) ProbeAllProvidersStream(
 	probeSem := make(chan struct{}, 25)
 
 	for _, prov := range providersList {
+		if ctx.Err() != nil {
+			break
+		}
 		if !prov.Enabled {
 			continue
 		}
 
 		if onProviderStart != nil {
-			onProviderStart(prov.ID)
+			onProviderStart(prov.ID, prov.Name)
 		}
 
 		wg.Add(1)
@@ -674,13 +768,19 @@ func (p *Prober) ProbeAllProvidersStream(
 			var lastErr error
 
 			for _, t := range targets {
+				if ctx.Err() != nil {
+					return
+				}
 				testDomain := getDomainForTarget(t)
-				ips, err := ResolveViaProvider(pr, testDomain, p.Timeout)
+				ips, err := resolveViaProviderCtx(ctx, pr, testDomain, p.Timeout)
 				if err != nil {
 					lastErr = err
 				} else {
 					resolvedMap[t] = ips
 				}
+			}
+			if ctx.Err() != nil {
+				return
 			}
 
 			// 2. Candidate IPs per provider: deduplicated pool of resolved + Gateways (excluding fallback IPs)
@@ -726,15 +826,29 @@ func (p *Prober) ProbeAllProvidersStream(
 				var pWg sync.WaitGroup
 				var pMu sync.Mutex
 
+			candidates:
 				for ip := range poolSet {
 					for _, t := range targets {
+						if ctx.Err() != nil {
+							break candidates
+						}
 						pWg.Add(1)
 						go func(candIP string, target domain.ServiceTarget) {
 							defer pWg.Done()
-							probeSem <- struct{}{}
+							select {
+							case probeSem <- struct{}{}:
+							case <-ctx.Done():
+								return
+							}
 							defer func() { <-probeSem }()
+							if ctx.Err() != nil {
+								return
+							}
 
-							r := p.ProbeTargetIP(candIP, target)
+							r := p.ProbeTargetIPCtx(ctx, candIP, target)
+							if ctx.Err() != nil {
+								return
+							}
 							r.ProviderID = pr.ID
 							r.ProviderName = pr.Name
 
@@ -745,6 +859,10 @@ func (p *Prober) ProbeAllProvidersStream(
 					}
 				}
 				pWg.Wait()
+			}
+
+			if ctx.Err() != nil {
+				return
 			}
 
 			if onProviderDone != nil {

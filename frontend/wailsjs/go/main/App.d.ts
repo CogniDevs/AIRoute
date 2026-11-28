@@ -9,6 +9,8 @@ export function ApplyAutoBest(arg1:Array<domain.ServiceTarget>):Promise<domain.R
 
 export function ApplyRoutes(arg1:Record<domain.ServiceTarget, string>,arg2:Array<domain.ServiceTarget>):Promise<domain.RouteState>;
 
+export function CancelProbe():Promise<void>;
+
 export function ClearRoutes():Promise<domain.RouteState>;
 
 export function DiagnoseRoutes():Promise<Array<main.RouteDiagnostic>>;
@@ -26,6 +28,8 @@ export function ResetDefaultProviders():Promise<void>;
 export function SyncCatalog():Promise<number>;
 
 export function TestProviders(arg1:domain.ServiceTarget):Promise<Array<domain.ProbeResult>>;
+
+export function TestProvidersList(arg1:Array<domain.ServiceTarget>):Promise<Array<domain.ProbeResult>>;
 
 export function ToggleProvider(arg1:string,arg2:boolean):Promise<void>;
 

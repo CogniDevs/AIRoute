@@ -261,22 +261,24 @@ type ServiceRoute struct {
 	ProviderName string        `json:"provider_name"`
 	IP           string        `json:"ip"`
 	LatencyMs    int64         `json:"latency_ms"`
+	Error        string        `json:"error,omitempty"` // per-service failure reason (e.g. "Нет подходящих DNS")
 }
 
 // RouteState represents the live status of the system routing.
 type RouteState struct {
-	IsEnabled      bool                         `json:"is_enabled"`
-	ActiveMode     RouteMode                    `json:"active_mode"`
-	ActiveTarget   ServiceTarget                `json:"active_target"`
-	ActiveProvider string                       `json:"active_provider"`
-	ActiveIP       string                       `json:"active_ip"`
-	LatencyMs      int64                        `json:"latency_ms"`
-	LastUpdated    time.Time                    `json:"last_updated"`
-	Message        string                       `json:"message"`
+	IsEnabled      bool                           `json:"is_enabled"`
+	ActiveMode     RouteMode                      `json:"active_mode"`
+	ActiveTarget   ServiceTarget                  `json:"active_target"`
+	ActiveProvider string                         `json:"active_provider"`
+	ActiveIP       string                         `json:"active_ip"`
+	LatencyMs      int64                          `json:"latency_ms"`
+	LastUpdated    time.Time                      `json:"last_updated"`
+	Message        string                         `json:"message"`
 	Routes         map[ServiceTarget]ServiceRoute `json:"routes"`
-	PatchedCount   int                          `json:"patched_count"`
-	TotalCount     int                          `json:"total_count"`
-	HostsPath      string                       `json:"hosts_path"`
-	ProxyRunning   bool                         `json:"proxy_running"`
-	ProxyAddr      string                       `json:"proxy_addr"`
+	PatchedCount   int                            `json:"patched_count"`
+	TotalCount     int                            `json:"total_count"`
+	HostsPath      string                         `json:"hosts_path"`
+	ProxyRunning   bool                           `json:"proxy_running"`
+	ProxyAddr      string                         `json:"proxy_addr"`
+	FailedTargets  map[ServiceTarget]string       `json:"failed_targets,omitempty"`
 }

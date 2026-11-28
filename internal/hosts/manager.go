@@ -73,11 +73,13 @@ func (m *Manager) ApplyServiceRoutes(routes map[domain.ServiceTarget]domain.Serv
 			provName = "Smart DNS"
 		}
 
-		var comment string
+		comment := fmt.Sprintf("# [%s] Provider: %s", target, provName)
+		if id := strings.TrimSpace(route.ProviderID); id != "" && id != "auto" {
+			comment += fmt.Sprintf(" | ID: %s", id)
+		}
+		comment += fmt.Sprintf(" | IP: %s", route.IP)
 		if route.LatencyMs > 0 {
-			comment = fmt.Sprintf("# [%s] Provider: %s | IP: %s | Latency: %dms", target, provName, route.IP, route.LatencyMs)
-		} else {
-			comment = fmt.Sprintf("# [%s] Provider: %s | IP: %s", target, provName, route.IP)
+			comment += fmt.Sprintf(" | Latency: %dms", route.LatencyMs)
 		}
 
 		activeSections = append(activeSections, comment)
@@ -196,6 +198,7 @@ func (m *Manager) GetActiveRoutes() (isActive bool, routes map[domain.ServiceTar
 	inSection := false
 	var currentTarget domain.ServiceTarget
 	var currentProvider string
+	var currentProviderID string
 	var currentLatency int64
 
 	for _, l := range lines {
@@ -211,13 +214,15 @@ func (m *Manager) GetActiveRoutes() (isActive bool, routes map[domain.ServiceTar
 			continue
 		}
 
-		// Parse metadata comment: e.g. "# [gemini] Provider: Zapret DNS | IP: 5.129.221.64 | Latency: 38ms"
+		// Parse metadata comment: e.g. "# [gemini] Provider: Zapret DNS | ID: zapret | IP: 5.129.221.64 | Latency: 38ms"
+		// ("ID:" is optional; older comments omit it).
 		if strings.HasPrefix(trimmed, "# [") {
 			idxEndBracket := strings.Index(trimmed, "]")
 			if idxEndBracket != -1 {
 				tgtStr := trimmed[3:idxEndBracket]
 				currentTarget = domain.ServiceTarget(tgtStr)
 				currentProvider = ""
+				currentProviderID = ""
 				currentLatency = 0
 
 				rest := trimmed[idxEndBracket+1:]
@@ -226,6 +231,8 @@ func (m *Manager) GetActiveRoutes() (isActive bool, routes map[domain.ServiceTar
 					part = strings.TrimSpace(part)
 					if strings.HasPrefix(part, "Provider:") {
 						currentProvider = strings.TrimSpace(strings.TrimPrefix(part, "Provider:"))
+					} else if strings.HasPrefix(part, "ID:") {
+						currentProviderID = strings.TrimSpace(strings.TrimPrefix(part, "ID:"))
 					} else if strings.HasPrefix(part, "Latency:") {
 						latStr := strings.TrimSpace(strings.TrimPrefix(part, "Latency:"))
 						latStr = strings.TrimSuffix(latStr, "ms")
@@ -267,10 +274,14 @@ func (m *Manager) GetActiveRoutes() (isActive bool, routes map[domain.ServiceTar
 			if detectedTarget != "" {
 				existing := routes[detectedTarget]
 				if !existing.Enabled {
+					provID := currentProviderID
+					if provID == "" {
+						provID = "auto"
+					}
 					routes[detectedTarget] = domain.ServiceRoute{
 						Target:       detectedTarget,
 						Enabled:      true,
-						ProviderID:   "auto",
+						ProviderID:   provID,
 						ProviderName: currentProvider,
 						IP:           ip,
 						LatencyMs:    currentLatency,
