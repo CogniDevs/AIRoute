@@ -6,16 +6,20 @@ export function AddCustomProvider(arg1) {
   return window['go']['main']['App']['AddCustomProvider'](arg1);
 }
 
-export function ApplyAutoBest(enabledTargets) {
-  return window['go']['main']['App']['ApplyAutoBest'](enabledTargets);
+export function ApplyAutoBest(arg1) {
+  return window['go']['main']['App']['ApplyAutoBest'](arg1);
 }
 
-export function ApplyRoutes(selections, enabledTargets) {
-  return window['go']['main']['App']['ApplyRoutes'](selections, enabledTargets);
+export function ApplyRoutes(arg1, arg2) {
+  return window['go']['main']['App']['ApplyRoutes'](arg1, arg2);
 }
 
 export function ClearRoutes() {
   return window['go']['main']['App']['ClearRoutes']();
+}
+
+export function DiagnoseRoutes() {
+  return window['go']['main']['App']['DiagnoseRoutes']();
 }
 
 export function GetHostsPath() {
@@ -46,12 +50,12 @@ export function TestProviders(arg1) {
   return window['go']['main']['App']['TestProviders'](arg1);
 }
 
-export function ToggleProxy(enable, port) {
-  return window['go']['main']['App']['ToggleProxy'](enable, port);
-}
-
 export function ToggleProvider(arg1, arg2) {
   return window['go']['main']['App']['ToggleProvider'](arg1, arg2);
+}
+
+export function ToggleProxy(arg1, arg2) {
+  return window['go']['main']['App']['ToggleProxy'](arg1, arg2);
 }
 
 export function ToggleRoute(arg1, arg2, arg3) {

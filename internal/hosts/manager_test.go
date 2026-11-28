@@ -1,6 +1,7 @@
 package hosts
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,7 +23,7 @@ func TestHostsManager_ApplyAndClear(t *testing.T) {
 
 	// 1. Verify initially inactive
 	isActive, routes, patchedCount, totalCount := mgr.GetActiveRoutes()
-	if isActive || patchedCount != 0 || totalCount != 5 {
+	if isActive || patchedCount != 0 || totalCount != len(domain.AllServiceTargets) {
 		t.Errorf("expected inactive route, got active=%v, patched=%d, total=%d", isActive, patchedCount, totalCount)
 	}
 
@@ -118,5 +119,120 @@ func TestHostsManager_ApplyAndClear(t *testing.T) {
 	}
 	if !strings.Contains(content, "192.168.1.10 my-router") {
 		t.Errorf("user custom hosts entry was lost after ClearRoute: %s", content)
+	}
+}
+
+func TestHostsManager_MultiDomainPerLine(t *testing.T) {
+	orig := domain.TargetDomains
+	defer func() { domain.TargetDomains = orig }()
+
+	var gemini, claude []string
+	for i := 0; i < 23; i++ {
+		gemini = append(gemini, fmt.Sprintf("g%d.example.com", i))
+	}
+	for i := 0; i < 9; i++ {
+		claude = append(claude, fmt.Sprintf("c%d.example.com", i))
+	}
+	domain.TargetDomains = map[domain.ServiceTarget][]string{
+		domain.TargetGemini: gemini,
+		domain.TargetClaude: claude,
+	}
+
+	hostsFile := filepath.Join(t.TempDir(), "hosts")
+	if err := os.WriteFile(hostsFile, []byte("127.0.0.1 localhost\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	mgr := &Manager{hostsPath: hostsFile}
+
+	routes := map[domain.ServiceTarget]domain.ServiceRoute{
+		domain.TargetGemini: {Target: domain.TargetGemini, Enabled: true, ProviderName: "P1", IP: "1.2.3.4", LatencyMs: 12},
+		domain.TargetClaude: {Target: domain.TargetClaude, Enabled: true, ProviderName: "P2", IP: "5.6.7.8"},
+	}
+	if err := mgr.ApplyServiceRoutes(routes); err != nil {
+		t.Fatalf("ApplyServiceRoutes failed: %v", err)
+	}
+
+	data, _ := os.ReadFile(hostsFile)
+	content := string(data)
+
+	// 23 domains -> 3 lines (9+9+5), 9 domains -> 1 line.
+	var geminiLines, claudeLines int
+	for _, l := range strings.Split(content, "\n") {
+		f := strings.Fields(l)
+		if len(f) == 0 || strings.HasPrefix(f[0], "#") {
+			continue
+		}
+		if len(f)-1 > MaxHostsPerLine {
+			t.Errorf("line has more than %d hostnames: %q", MaxHostsPerLine, l)
+		}
+		switch f[0] {
+		case "1.2.3.4":
+			geminiLines++
+		case "5.6.7.8":
+			claudeLines++
+		}
+	}
+	if geminiLines != 3 || claudeLines != 1 {
+		t.Errorf("unexpected line counts gemini=%d claude=%d\n%s", geminiLines, claudeLines, content)
+	}
+	for _, d := range append(append([]string{}, gemini...), claude...) {
+		if !strings.Contains(content, d) {
+			t.Errorf("domain %s missing from hosts", d)
+		}
+	}
+	if !strings.Contains(content, "# [gemini] Provider: P1 | IP: 1.2.3.4 | Latency: 12ms") {
+		t.Errorf("metadata comment missing:\n%s", content)
+	}
+
+	// Round trip.
+	isActive, parsed, patched, total := mgr.GetActiveRoutes()
+	if !isActive || patched != 2 || total != len(domain.AllServiceTargets) {
+		t.Fatalf("unexpected state active=%v patched=%d total=%d", isActive, patched, total)
+	}
+	if g := parsed[domain.TargetGemini]; !g.Enabled || g.IP != "1.2.3.4" || g.ProviderName != "P1" || g.LatencyMs != 12 {
+		t.Errorf("gemini mismatch: %+v", g)
+	}
+	if c := parsed[domain.TargetClaude]; !c.Enabled || c.IP != "5.6.7.8" || c.ProviderName != "P2" {
+		t.Errorf("claude mismatch: %+v", c)
+	}
+	if parsed[domain.TargetChatGPT].Enabled {
+		t.Errorf("chatgpt should not be enabled")
+	}
+
+	// Idempotent re-apply and clear.
+	if err := mgr.ApplyServiceRoutes(routes); err != nil {
+		t.Fatal(err)
+	}
+	data2, _ := os.ReadFile(hostsFile)
+	if string(data2) != content {
+		t.Errorf("re-apply is not idempotent")
+	}
+	if err := mgr.ClearRoute(); err != nil {
+		t.Fatal(err)
+	}
+	if active, _, _, _ := mgr.GetActiveRoutes(); active {
+		t.Errorf("expected inactive after clear")
+	}
+}
+
+func TestHostsManager_ParseLegacyAndMultiLines(t *testing.T) {
+	hostsFile := filepath.Join(t.TempDir(), "hosts")
+	content := "127.0.0.1 localhost\n\n" + SectionStartMarker + " ===\n" +
+		"# Managed by AIRoute. Do not edit manually.\n" +
+		"# [gemini] Provider: Old | IP: 9.9.9.9 | Latency: 7ms\n" +
+		"9.9.9.9          gemini.google.com\n" +
+		"9.9.9.9          a.example.com b.example.com c.example.com\n" +
+		SectionEndMarker + "\n"
+	if err := os.WriteFile(hostsFile, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+	mgr := &Manager{hostsPath: hostsFile}
+	active, routes, patched, _ := mgr.GetActiveRoutes()
+	if !active || patched != 1 {
+		t.Fatalf("active=%v patched=%d", active, patched)
+	}
+	g := routes[domain.TargetGemini]
+	if g.IP != "9.9.9.9" || g.ProviderName != "Old" || g.LatencyMs != 7 {
+		t.Errorf("gemini mismatch: %+v", g)
 	}
 }

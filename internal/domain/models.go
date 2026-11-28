@@ -1,6 +1,10 @@
 package domain
 
-import "time"
+import (
+	"net"
+	"strings"
+	"time"
+)
 
 // ServiceTarget defines supported AI ecosystem targets.
 type ServiceTarget string
@@ -12,6 +16,9 @@ const (
 	TargetChatGPT     ServiceTarget = "chatgpt"
 	TargetAntigravity ServiceTarget = "antigravity"
 	TargetCursor      ServiceTarget = "cursor"
+	TargetCopilot     ServiceTarget = "copilot"
+	TargetWindsurf    ServiceTarget = "windsurf"
+	TargetGrok        ServiceTarget = "grok"
 )
 
 // AllServiceTargets lists all concrete AI targets (excluding TargetAll).
@@ -21,46 +28,85 @@ var AllServiceTargets = []ServiceTarget{
 	TargetChatGPT,
 	TargetAntigravity,
 	TargetCursor,
+	TargetCopilot,
+	TargetWindsurf,
+	TargetGrok,
 }
 
 // TargetDomains maps each service target to its critical routed domain list.
 var TargetDomains = map[ServiceTarget][]string{
 	TargetGemini: {
 		"gemini.google.com",
+		"gemini.google",
 		"geminiweb-pa.clients6.google.com",
 		"aistudio.google.com",
+		"ai.studio",
+		"ai.dev",
+		"ai.google.dev",
 		"alkalimakersuite-pa.clients6.google.com",
+		"alkalicore-pa.clients6.google.com",
 		"proactivebackend-pa.googleapis.com",
+		"waa-pa.googleapis.com",
 		"generativelanguage.googleapis.com",
 		"makersuite.google.com",
+		"notebooklm.google.com",
+		"notebooklm-pa.googleapis.com",
+		"gemini.gstatic.com",
+		"scf.usercontent.goog",
+		"jules.google.com",
+		"labs.google.com",
 	},
 	TargetClaude: {
 		"claude.ai",
+		"claude.com",
+		"claudeusercontent.com",
+		"sso.claude.com",
 		"api.anthropic.com",
 		"cdn.claude.ai",
 		"anthropic.com",
 		"statsig.anthropic.com",
+		"assets-proxy.anthropic.com",
 	},
 	TargetChatGPT: {
 		"chatgpt.com",
+		"chatgpt.site",
 		"openai.com",
+		"ai.com",
 		"chat.com",
 		"sora.com",
+		"searchgpt.com",
 		"oaistatic.com",
 		"oaiusercontent.com",
 		"oaistatsig.com",
 		"cdn.oaistatic.com",
 		"persistent.oaistatic.com",
+		"images.openai.com",
 		"api.openai.com",
 		"auth.openai.com",
 		"auth0.openai.com",
 		"platform.openai.com",
 		"ab.chatgpt.com",
 		"files.oaiusercontent.com",
+		"livekit.cloud",
+		"arkoselabs.com",
+		"auth0.com",
+		"workos.com",
+		"statsig.com",
+		"statsigapi.net",
+		"featuregates.org",
 	},
 	TargetAntigravity: {
+		"antigravity.google",
+		"antigravity.google.com",
+		"antigravity-pa.googleapis.com",
+		"antigravity.googleapis.com",
+		"antigravity-unleash.goog",
 		"daily-cloudcode-pa.googleapis.com",
 		"cloudcode-pa.googleapis.com",
+		"cloudaicompanion.googleapis.com",
+		"aiplatform.googleapis.com",
+		"developerprofiles-pa.googleapis.com",
+		"appcatalyst.pa.googleapis.com",
 		"aicode.googleapis.com",
 		"jetski-webchannel.googleapis.com",
 		"generativelanguage.googleapis.com",
@@ -68,10 +114,87 @@ var TargetDomains = map[ServiceTarget][]string{
 	},
 	TargetCursor: {
 		"cursor.com",
+		"cursor.sh",
+		"cursorapi.com",
+		"cursor-cdn.com",
+		"cursorvm.com",
 		"api2.cursor.sh",
 		"repo42.cursor.sh",
 		"api.cursor.sh",
+		"download.todesktop.com",
 	},
+	TargetCopilot: {
+		"githubcopilot.com",
+		"api.githubcopilot.com",
+		"copilot-proxy.githubusercontent.com",
+		"copilot-telemetry.githubusercontent.com",
+		"default.exp-tas.com",
+		"models.github.ai",
+	},
+	TargetWindsurf: {
+		"windsurf.com",
+		"codeium.com",
+		"api.codeium.com",
+		"inference.codeium.com",
+	},
+	TargetGrok: {
+		"grok.com",
+		"x.ai",
+		"api.x.ai",
+	},
+}
+
+var passthroughSuffixes = []string{
+	".ru",
+	".su",
+	".by",
+	".рф",
+	".xn--p1ai",
+	".local",
+	".localhost",
+}
+
+var passthroughDomains = []string{
+	"localhost",
+	"sberbank.ru",
+	"gosuslugi.ru",
+	"tinkoff.ru",
+	"tbank.ru",
+	"vtb.ru",
+	"alfabank.ru",
+	"yandex.ru",
+	"vk.com",
+	"mail.ru",
+	"ozon.ru",
+	"wildberries.ru",
+}
+
+// IsPassthroughDomain reports whether host belongs to a local or domestic (RU/BY)
+// domain that must never be routed through AI bypass proxies/hosts.
+func IsPassthroughDomain(host string) bool {
+	h := strings.TrimSpace(host)
+	if h == "" {
+		return false
+	}
+	if stripped, _, err := net.SplitHostPort(h); err == nil {
+		h = stripped
+	}
+	h = strings.TrimSuffix(strings.ToLower(h), ".")
+	if h == "" {
+		return false
+	}
+
+	for _, suffix := range passthroughSuffixes {
+		if strings.HasSuffix(h, suffix) {
+			return true
+		}
+	}
+	for _, d := range passthroughDomains {
+		if h == d || strings.HasSuffix(h, "."+d) {
+			return true
+		}
+	}
+	return false
 }
 
 // GetAllDomains returns the combined deduplicated list of domains for all AI targets.

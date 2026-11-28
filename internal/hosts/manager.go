@@ -18,6 +18,10 @@ import (
 const (
 	SectionStartMarker = "# === AIROUTE START"
 	SectionEndMarker   = "# === AIROUTE END ==="
+
+	// MaxHostsPerLine is the maximum number of hostnames written per hosts line
+	// (Windows resolver limits entries per line).
+	MaxHostsPerLine = 9
 )
 
 // Manager safely edits OS hosts files with dedicated markers and privilege elevation.
@@ -77,8 +81,13 @@ func (m *Manager) ApplyServiceRoutes(routes map[domain.ServiceTarget]domain.Serv
 		}
 
 		activeSections = append(activeSections, comment)
-		for _, d := range domain.TargetDomains[target] {
-			activeSections = append(activeSections, fmt.Sprintf("%-16s %s", route.IP, d))
+		doms := domain.TargetDomains[target]
+		for i := 0; i < len(doms); i += MaxHostsPerLine {
+			end := i + MaxHostsPerLine
+			if end > len(doms) {
+				end = len(doms)
+			}
+			activeSections = append(activeSections, fmt.Sprintf("%-16s %s", route.IP, strings.Join(doms[i:end], " ")))
 		}
 	}
 
@@ -233,15 +242,26 @@ func (m *Manager) GetActiveRoutes() (isActive bool, routes map[domain.ServiceTar
 			continue
 		}
 
-		// Line format: "<IP> <domain>"
+		// Line format: "<IP> <domain> [<domain> ...]" (up to MaxHostsPerLine domains)
 		fields := strings.Fields(trimmed)
+		// Drop inline comment, if any.
+		for i, f := range fields {
+			if strings.HasPrefix(f, "#") {
+				fields = fields[:i]
+				break
+			}
+		}
 		if len(fields) >= 2 {
 			ip := fields[0]
-			dom := fields[1]
 
 			detectedTarget := currentTarget
 			if detectedTarget == "" {
-				detectedTarget = domainToTarget[dom]
+				for _, dom := range fields[1:] {
+					if t, ok := domainToTarget[dom]; ok {
+						detectedTarget = t
+						break
+					}
+				}
 			}
 
 			if detectedTarget != "" {

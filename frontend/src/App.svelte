@@ -8,6 +8,7 @@
     ApplyRoutes,
     ClearRoutes,
     VerifyActive,
+    DiagnoseRoutes,
     ToggleProxy,
     AddCustomProvider,
     UpdateProvider,
@@ -17,7 +18,7 @@
     SyncCatalog
   } from '../wailsjs/go/main/App.js';
   import { EventsOn, EventsOff } from '../wailsjs/runtime/runtime.js';
-  import { domain } from '../wailsjs/go/models';
+  import { domain, main } from '../wailsjs/go/models';
   import logoImg from './assets/images/logo-universal.png';
 
   type Tab = 'routes' | 'servers' | 'settings';
@@ -28,7 +29,10 @@
     { id: 'claude', name: 'Anthropic Claude', desc: 'Claude AI, Anthropic API, Claude CDN' },
     { id: 'chatgpt', name: 'OpenAI ChatGPT', desc: 'ChatGPT, OpenAI API, Sora, Auth0' },
     { id: 'antigravity', name: 'Antigravity IDE', desc: 'CloudCode PA, JetSki WebChannel, AICode' },
-    { id: 'cursor', name: 'Cursor IDE', desc: 'Cursor API, Repo42, Cloudflare Edge' }
+    { id: 'cursor', name: 'Cursor IDE', desc: 'Cursor API, Repo42, Cloudflare Edge' },
+    { id: 'copilot', name: 'GitHub Copilot', desc: 'Copilot API, Proxy, Models GitHub AI' },
+    { id: 'windsurf', name: 'Windsurf / Codeium', desc: 'Windsurf IDE, Codeium API, Inference' },
+    { id: 'grok', name: 'xAI Grok', desc: 'Grok Web, xAI API' }
   ];
 
   let status: domain.RouteState = new domain.RouteState({
@@ -41,7 +45,7 @@
     message: 'Инициализация...',
     routes: {},
     patched_count: 0,
-    total_count: 5,
+    total_count: ALL_SERVICES.length,
     hosts_path: '',
     proxy_running: false,
     proxy_addr: ''
@@ -50,10 +54,12 @@
   let providers: domain.Provider[] = [];
   let probeResults: domain.ProbeResult[] = [];
   let probingProviders = new Set<string>();
+  let diagnosticResults: main.RouteDiagnostic[] = [];
 
   let isScanning: boolean = false;
   let isApplying: boolean = false;
   let isVerifying: boolean = false;
+  let isDiagnosing: boolean = false;
   let isTogglingProxy: boolean = false;
   let isSyncingCatalog: boolean = false;
   let errorMessage: string = '';
@@ -69,7 +75,10 @@
     claude: true,
     chatgpt: true,
     antigravity: true,
-    cursor: true
+    cursor: true,
+    copilot: true,
+    windsurf: true,
+    grok: true
   };
 
   let targetProvider: Record<string, string> = {
@@ -77,7 +86,10 @@
     claude: 'auto',
     chatgpt: 'auto',
     antigravity: 'auto',
-    cursor: 'auto'
+    cursor: 'auto',
+    copilot: 'auto',
+    windsurf: 'auto',
+    grok: 'auto'
   };
 
   // Edit Server Modal state
@@ -222,12 +234,20 @@
         probeResults = data.results;
       }
     });
+
+    EventsOn('diagnostics:done', (results: main.RouteDiagnostic[]) => {
+      isDiagnosing = false;
+      if (Array.isArray(results)) {
+        diagnosticResults = results;
+      }
+    });
   });
 
   onDestroy(() => {
     EventsOff('probe:start');
     EventsOff('probe:provider');
     EventsOff('probe:done');
+    EventsOff('diagnostics:done');
   });
 
   async function refreshState() {
@@ -303,6 +323,7 @@
     successNotice = '';
     try {
       status = await ClearRoutes();
+      diagnosticResults = [];
       successNotice = 'Файл hosts успешно очищен от правил AIRoute';
       setTimeout(() => successNotice = '', 4000);
     } catch (err: any) {
@@ -325,6 +346,38 @@
       errorMessage = String(err);
     } finally {
       isVerifying = false;
+    }
+  }
+
+  async function handleDiagnoseRoutes() {
+    isDiagnosing = true;
+    errorMessage = '';
+    successNotice = '';
+    try {
+      diagnosticResults = await DiagnoseRoutes();
+    } catch (err: any) {
+      errorMessage = String(err);
+    } finally {
+      isDiagnosing = false;
+    }
+  }
+
+  function getServiceName(targetId: string): string {
+    return ALL_SERVICES.find(s => s.id === targetId)?.name || targetId;
+  }
+
+  function getDiagStatusLabel(diagStatus: string): string {
+    switch (diagStatus) {
+      case 'ok':
+        return 'OK';
+      case 'warning':
+        return 'Внимание';
+      case 'error':
+        return 'Ошибка';
+      case 'disabled':
+        return 'Отключен';
+      default:
+        return diagStatus;
     }
   }
 
@@ -635,8 +688,100 @@
                 <span>Откатить hosts</span>
               </button>
             {/if}
+
+            <button
+              class="btn-action secondary"
+              disabled={isDiagnosing || isApplying}
+              on:click={handleDiagnoseRoutes}
+              title="Проверить системный DNS-резолв (hosts), IPv6 и TLS-соединение для всех сервисов"
+            >
+              {#if isDiagnosing}
+                <span class="mini-spinner"></span>
+                <span>Диагностика...</span>
+              {:else}
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+                  <circle cx="11" cy="11" r="8"></circle>
+                  <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                </svg>
+                <span>Диагностика DNS</span>
+              {/if}
+            </button>
           </div>
         </div>
+
+        {#if diagnosticResults.length > 0}
+          <section class="diag-panel" aria-label="Результаты диагностики DNS">
+            <div class="diag-header">
+              <div class="diag-title-group">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                </svg>
+                <span class="diag-title">Диагностика DNS и маршрутов</span>
+                <span class="diag-summary">
+                  OK: {diagnosticResults.filter(d => d.status === 'ok').length} / {diagnosticResults.length}
+                </span>
+              </div>
+              <div class="diag-header-actions">
+                <button class="diag-refresh-btn" disabled={isDiagnosing} on:click={handleDiagnoseRoutes} title="Повторить диагностику">
+                  Повторить
+                </button>
+                <button class="icon-close" on:click={() => diagnosticResults = []} title="Скрыть панель">✕</button>
+              </div>
+            </div>
+
+            <div class="diag-list">
+              {#each diagnosticResults as diag}
+                <div class="diag-row status-{diag.status}">
+                  <div class="diag-row-top">
+                    <div class="diag-identity">
+                      <span class="diag-service">{getServiceName(diag.target)}</span>
+                      <span class="diag-domain">{diag.domain}</span>
+                    </div>
+
+                    <div class="diag-badges">
+                      <span class="diag-badge status-{diag.status}">{getDiagStatusLabel(diag.status)}</span>
+
+                      {#if diag.has_ipv6}
+                        <span class="diag-badge ipv6" title="Обнаружен IPv6-адрес: возможен обход правил hosts">
+                          IPv6
+                        </span>
+                      {/if}
+
+                      {#if diag.status !== 'disabled'}
+                        <span class="diag-badge" class:tls-ok={diag.tls_ok} class:tls-fail={!diag.tls_ok}>
+                          {diag.tls_ok ? 'TLS OK' : 'TLS FAIL'}
+                        </span>
+
+                        {#if diag.latency_ms > 0}
+                          <span class="diag-badge lat">{diag.latency_ms} ms</span>
+                        {/if}
+                      {/if}
+                    </div>
+                  </div>
+
+                  {#if diag.status !== 'disabled'}
+                    <div class="diag-ips">
+                      <div class="diag-ip-item">
+                        <span class="diag-ip-label">Ожидаемый IP (hosts):</span>
+                        <code class="diag-ip-val">{diag.expected_ip || '—'}</code>
+                      </div>
+                      <div class="diag-ip-item">
+                        <span class="diag-ip-label">Резолв системы:</span>
+                        <code class="diag-ip-val" class:mismatch={!diag.matches_hosts}>
+                          {diag.resolved_ips && diag.resolved_ips.length > 0 ? diag.resolved_ips.join(', ') : 'не разрешён'}
+                        </code>
+                      </div>
+                    </div>
+                  {/if}
+
+                  {#if diag.hint}
+                    <p class="diag-hint">{diag.hint}</p>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          </section>
+        {/if}
 
         <!-- Filter toggle for selectors -->
         <div class="routes-filter-row">
@@ -816,11 +961,11 @@
                   {#if serverStats[prov.id] && serverStats[prov.id].tested}
                     <span
                       class="coverage-badge"
-                      class:full={serverStats[prov.id].workingCount >= 4}
-                      class:partial={serverStats[prov.id].workingCount > 0 && serverStats[prov.id].workingCount < 4}
+                      class:full={serverStats[prov.id].workingCount >= ALL_SERVICES.length - 2}
+                      class:partial={serverStats[prov.id].workingCount > 0 && serverStats[prov.id].workingCount < ALL_SERVICES.length - 2}
                       class:none={serverStats[prov.id].workingCount === 0}
                     >
-                      {serverStats[prov.id].workingCount}/5 сервисов
+                      {serverStats[prov.id].workingCount}/{ALL_SERVICES.length} сервисов
                     </span>
                   {/if}
                 </div>
@@ -1151,6 +1296,7 @@
   .view-body {
     flex: 1;
     overflow-y: auto;
+    overflow-x: hidden;
     padding: 20px 24px;
   }
 
@@ -1817,6 +1963,225 @@
     padding-top: 18px;
   }
 
+  /* DNS Diagnostics Panel */
+  .diag-panel {
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 18px;
+    margin-bottom: 16px;
+    max-width: 100%;
+    overflow: hidden;
+  }
+
+  .diag-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 12px;
+    flex-wrap: wrap;
+  }
+
+  .diag-title-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text-primary);
+    min-width: 0;
+  }
+
+  .diag-title {
+    font-size: 14px;
+    font-weight: 600;
+  }
+
+  .diag-summary {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    background-color: var(--bg-card);
+    border: 1px solid var(--border);
+    padding: 2px 8px;
+    border-radius: 10px;
+  }
+
+  .diag-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .diag-refresh-btn {
+    font-size: 12px;
+    color: var(--text-secondary);
+    background-color: var(--bg-card);
+    border: 1px solid var(--border);
+    padding: 4px 10px;
+    border-radius: 6px;
+  }
+  .diag-refresh-btn:hover {
+    color: var(--text-primary);
+    background-color: var(--bg-surface-hover);
+  }
+
+  .diag-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .diag-row {
+    background-color: var(--bg-card);
+    border: 1px solid var(--border);
+    border-left-width: 3px;
+    border-radius: 8px;
+    padding: 10px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .diag-row.status-ok {
+    border-left-color: var(--success);
+  }
+  .diag-row.status-warning {
+    border-left-color: var(--warning);
+  }
+  .diag-row.status-error {
+    border-left-color: var(--danger);
+  }
+  .diag-row.status-disabled {
+    border-left-color: var(--text-muted);
+    opacity: 0.72;
+  }
+
+  .diag-row-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .diag-identity {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .diag-service {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .diag-domain {
+    font-size: 12px;
+    font-family: monospace;
+    color: var(--text-muted);
+    overflow-wrap: anywhere;
+  }
+
+  .diag-badges {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .diag-badge {
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.3px;
+    padding: 2px 7px;
+    border-radius: 4px;
+  }
+
+  .diag-badge.status-ok {
+    background-color: var(--success-bg);
+    color: var(--success);
+  }
+  .diag-badge.status-warning {
+    background-color: var(--warning-bg);
+    color: var(--warning);
+  }
+  .diag-badge.status-error {
+    background-color: var(--danger-bg);
+    color: var(--danger);
+  }
+  .diag-badge.status-disabled {
+    background-color: var(--bg-surface);
+    color: var(--text-muted);
+  }
+
+  .diag-badge.ipv6 {
+    background-color: rgba(245, 158, 11, 0.16);
+    color: var(--warning);
+    border: 1px solid rgba(245, 158, 11, 0.3);
+  }
+
+  .diag-badge.tls-ok {
+    background-color: var(--success-bg);
+    color: var(--success);
+  }
+
+  .diag-badge.tls-fail {
+    background-color: var(--danger-bg);
+    color: var(--danger);
+  }
+
+  .diag-badge.lat {
+    background-color: var(--bg-surface);
+    color: var(--text-secondary);
+    text-transform: none;
+  }
+
+  .diag-ips {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
+    font-size: 12px;
+  }
+
+  .diag-ip-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .diag-ip-label {
+    color: var(--text-muted);
+  }
+
+  .diag-ip-val {
+    font-family: monospace;
+    font-size: 11px;
+    color: var(--primary-hover);
+    background-color: var(--bg-surface);
+    padding: 2px 6px;
+    border-radius: 4px;
+    overflow-wrap: anywhere;
+  }
+
+  .diag-ip-val.mismatch {
+    color: var(--warning);
+  }
+
+  .diag-hint {
+    font-size: 12px;
+    color: var(--text-secondary);
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+  }
+
   @media (max-width: 680px) {
     .add-grid {
       grid-template-columns: 1fr;
@@ -1824,6 +2189,14 @@
     .status-hero {
       flex-direction: column;
       align-items: flex-start;
+    }
+    .service-card {
+      flex-direction: column;
+      align-items: stretch;
+    }
+    .service-selector {
+      min-width: 0;
+      width: 100%;
     }
   }
 </style>

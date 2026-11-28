@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -266,6 +268,178 @@ func (a *App) VerifyActive() domain.RouteState {
 	}
 
 	return a.GetStatus()
+}
+
+// Diagnostic status values returned in RouteDiagnostic.Status.
+const (
+	DiagStatusOK       = "ok"
+	DiagStatusWarning  = "warning"
+	DiagStatusError    = "error"
+	DiagStatusDisabled = "disabled"
+)
+
+// RouteDiagnostic is a post-apply connectivity report for a single AI target:
+// it checks that the OS resolver really honours the patched hosts entry and that
+// the routed gateway completes a verified TLS handshake for the target domain.
+type RouteDiagnostic struct {
+	Target       domain.ServiceTarget `json:"target"`
+	Domain       string               `json:"domain"`
+	ExpectedIP   string               `json:"expected_ip"`
+	ResolvedIPs  []string             `json:"resolved_ips"`
+	MatchesHosts bool                 `json:"matches_hosts"`
+	HasIPv6      bool                 `json:"has_ipv6"`
+	TLSOK        bool                 `json:"tls_ok"`
+	LatencyMs    int64                `json:"latency_ms"`
+	Status       string               `json:"status"`
+	Hint         string               `json:"hint"`
+}
+
+// DiagnoseRoutes verifies every concrete AI target after hosts have been applied:
+// OS resolver result vs. patched hosts IP, IPv6 leakage and TLS reachability on 443.
+func (a *App) DiagnoseRoutes() []RouteDiagnostic {
+	_, routes, _, _ := a.hostsMgr.GetActiveRoutes()
+
+	targets := domain.AllServiceTargets
+	results := make([]RouteDiagnostic, len(targets))
+	var wg sync.WaitGroup
+
+	for i, t := range targets {
+		route := routes[t]
+		diag := RouteDiagnostic{
+			Target:      t,
+			Domain:      diagnosticDomain(t),
+			ExpectedIP:  strings.TrimSpace(route.IP),
+			ResolvedIPs: []string{},
+		}
+		if !route.Enabled || diag.ExpectedIP == "" {
+			diag.Status = DiagStatusDisabled
+			diag.Hint = "Маршрут для сервиса не активен в hosts"
+			results[i] = diag
+			continue
+		}
+
+		wg.Add(1)
+		go func(idx int, d RouteDiagnostic) {
+			defer wg.Done()
+			results[idx] = runRouteDiagnostic(d, a.prober.Timeout)
+		}(i, diag)
+	}
+
+	wg.Wait()
+
+	if a.ctx != nil {
+		wailsruntime.EventsEmit(a.ctx, "diagnostics:done", results)
+	}
+	return results
+}
+
+// diagnosticDomain picks the representative probe domain for a target, making sure
+// it is one of the domains actually written to hosts for that target.
+func diagnosticDomain(t domain.ServiceTarget) string {
+	rep := probe.RepresentativeDomain(t)
+	list := domain.TargetDomains[t]
+	for _, d := range list {
+		if d == rep {
+			return rep
+		}
+	}
+	if len(list) > 0 {
+		return list[0]
+	}
+	return rep
+}
+
+func runRouteDiagnostic(d RouteDiagnostic, timeout time.Duration) RouteDiagnostic {
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+
+	// 1. OS resolver (honours hosts file and the system DNS client cache).
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, d.Domain)
+	cancel()
+	if err != nil {
+		d.Status = DiagStatusError
+		d.Hint = fmt.Sprintf("Системный резолвер не смог разрешить %s (%v). Проверьте hosts и службу DNS-клиента", d.Domain, err)
+		return d
+	}
+
+	var ipv4s []string
+	for _, ad := range addrs {
+		ipStr := ad.IP.String()
+		d.ResolvedIPs = append(d.ResolvedIPs, ipStr)
+		if ad.IP.To4() != nil {
+			ipv4s = append(ipv4s, ipStr)
+			if ipStr == d.ExpectedIP {
+				d.MatchesHosts = true
+			}
+		} else {
+			d.HasIPv6 = true
+		}
+	}
+
+	// 2. TLS reachability against the address the OS actually hands to applications.
+	dialIP := ""
+	switch {
+	case d.MatchesHosts:
+		dialIP = d.ExpectedIP
+	case len(ipv4s) > 0:
+		dialIP = ipv4s[0]
+	case len(d.ResolvedIPs) > 0:
+		dialIP = d.ResolvedIPs[0]
+	}
+
+	var tlsErr error
+	if dialIP != "" {
+		d.LatencyMs, tlsErr = verifyTLS(dialIP, d.Domain, timeout)
+		d.TLSOK = tlsErr == nil
+	} else {
+		tlsErr = fmt.Errorf("нет адресов для подключения")
+	}
+
+	// 3. Verdict.
+	switch {
+	case !d.MatchesHosts && len(ipv4s) == 0:
+		d.Status = DiagStatusError
+		d.Hint = fmt.Sprintf("Резолвер вернул только IPv6 (%s), запись hosts %s не применяется. Отключите IPv6 на сетевом адаптере или проверьте VPN/DNS-фильтр",
+			strings.Join(d.ResolvedIPs, ", "), d.ExpectedIP)
+	case !d.MatchesHosts:
+		d.Status = DiagStatusWarning
+		if !d.TLSOK {
+			d.Status = DiagStatusError
+		}
+		d.Hint = fmt.Sprintf("Резолвер вернул %s вместо %s из hosts: конфликт DNS. Выполните ipconfig /flushdns, проверьте VPN, антивирус или DNS-фильтр, перехватывающий запросы",
+			strings.Join(ipv4s, ", "), d.ExpectedIP)
+	case !d.TLSOK:
+		d.Status = DiagStatusError
+		d.Hint = fmt.Sprintf("hosts применён, но шлюз %s не прошёл TLS-проверку для %s (%v). Выберите другой шлюз или повторите сканирование",
+			d.ExpectedIP, d.Domain, tlsErr)
+	case d.HasIPv6:
+		d.Status = DiagStatusWarning
+		d.Hint = "hosts применён и TLS в порядке, но резолвер также отдаёт IPv6: приложения с приоритетом IPv6 могут обходить маршрут. Рекомендуется отключить IPv6 на адаптере"
+	default:
+		d.Status = DiagStatusOK
+		d.Hint = "Маршрут работает. Если браузер всё равно не открывает сервис, отключите в нём Secure DNS (DoH) и очистите кэш DNS браузера"
+	}
+
+	return d
+}
+
+// verifyTLS dials ip:443 and completes a certificate-verified TLS handshake for
+// serverName, returning the TCP+TLS setup time.
+func verifyTLS(ip, serverName string, timeout time.Duration) (int64, error) {
+	start := time.Now()
+	dialer := &net.Dialer{Timeout: timeout}
+	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(ip, "443"), &tls.Config{
+		ServerName: serverName,
+		MinVersion: tls.VersionTLS12,
+	})
+	latency := time.Since(start).Milliseconds()
+	if err != nil {
+		return latency, err
+	}
+	_ = conn.Close()
+	return latency, nil
 }
 
 // UpdateProvider adds or updates a provider (custom or overridden built-in).

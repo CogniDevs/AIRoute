@@ -45,6 +45,12 @@ func (p *Prober) ProbeTargetIP(ip string, target domain.ServiceTarget) domain.Pr
 		res.IsClean, res.Reason = p.checkAntigravity(ip)
 	case domain.TargetCursor:
 		res.IsClean, res.Reason = p.checkCursor(ip)
+	case domain.TargetCopilot:
+		res.IsClean, res.Reason = p.checkCopilot(ip)
+	case domain.TargetWindsurf:
+		res.IsClean, res.Reason = p.checkWindsurf(ip)
+	case domain.TargetGrok:
+		res.IsClean, res.Reason = p.checkGrok(ip)
 	default:
 		res.IsClean, res.Reason = p.checkGemini(ip)
 	}
@@ -156,12 +162,14 @@ func (p *Prober) checkGemini(ip string) (bool, string) {
 	}
 	resp := strings.ToLower(respBuilder.String())
 
-	if strings.Contains(resp, "302") || strings.Contains(resp, "sorry") ||
+	status := httpStatusCode(resp)
+
+	if status == 302 || status == 429 || strings.Contains(resp, "/sorry/") ||
 		strings.Contains(resp, "unusual traffic") || strings.Contains(resp, "recaptcha") ||
-		strings.Contains(resp, "429 too many requests") || strings.Contains(resp, "challenge-platform") {
+		strings.Contains(resp, "cf-mitigated: challenge") {
 		return false, "Blocked by Google (Captcha / Unusual Traffic)"
 	}
-	if strings.Contains(resp, "comss.one") || strings.TrimSpace(resp) == "direct" {
+	if isProviderStub(resp) {
 		return false, "Provider Stub (Not a proxy)"
 	}
 
@@ -170,7 +178,7 @@ func (p *Prober) checkGemini(ip string) (bool, string) {
 		strings.Contains(resp, "server: esf") ||
 		strings.Contains(resp, "server: scaffolding")
 
-	if !isGoogle && !strings.Contains(resp, "200") {
+	if !isGoogle && status != 200 {
 		return false, "Not a recognized Gemini gateway"
 	}
 
@@ -210,15 +218,13 @@ func (p *Prober) checkClaude(ip string) (bool, string) {
 	}
 	resp := strings.ToLower(respBuilder.String())
 
-	if strings.Contains(resp, "direct") || strings.Contains(resp, "comss.one") {
+	if isProviderStub(resp) {
 		return false, "Provider Stub (Not a proxy)"
 	}
 	if strings.Contains(resp, "app-unavailable-in-region") || strings.Contains(resp, "not available in your country") {
 		return false, "Regional Block (Anthropic)"
 	}
-	if strings.Contains(resp, "just a moment") || strings.Contains(resp, "challenge-platform") ||
-		strings.Contains(resp, "verify you are human") || strings.Contains(resp, "turnstile") ||
-		strings.Contains(resp, "403 forbidden") || strings.Contains(resp, "cf-mitigated") {
+	if isCloudflareChallenge(resp) || httpStatusCode(resp) == 403 {
 		return false, "Cloudflare Captcha Challenge (Blocked)"
 	}
 	if strings.Contains(resp, "server: cloudflare") || strings.Contains(resp, "cf-ray") {
@@ -261,15 +267,13 @@ func (p *Prober) checkChatGPT(ip string) (bool, string) {
 	}
 	resp := strings.ToLower(respBuilder.String())
 
-	if strings.Contains(resp, "direct") || strings.Contains(resp, "comss.one") {
+	if isProviderStub(resp) {
 		return false, "Provider Stub (Not a proxy)"
 	}
 	if strings.Contains(resp, "unable to load site") || strings.Contains(resp, "vpn") || strings.Contains(resp, "not available in your country") {
 		return false, "OpenAI Region/VPN Block"
 	}
-	if strings.Contains(resp, "just a moment") || strings.Contains(resp, "challenge-platform") ||
-		strings.Contains(resp, "verify you are human") || strings.Contains(resp, "turnstile") ||
-		strings.Contains(resp, "403 forbidden") || strings.Contains(resp, "cf-mitigated") {
+	if isCloudflareChallenge(resp) || httpStatusCode(resp) == 403 {
 		return false, "Cloudflare Captcha Challenge (Blocked)"
 	}
 	if strings.Contains(resp, "chatgpt") || strings.Contains(resp, "oai-did") || strings.Contains(resp, "cf-ray") || strings.Contains(resp, "server: cloudflare") {
@@ -354,15 +358,13 @@ func (p *Prober) checkCursor(ip string) (bool, string) {
 	}
 	resp := strings.ToLower(respBuilder.String())
 
-	if strings.Contains(resp, "direct") || strings.Contains(resp, "comss.one") {
+	if isProviderStub(resp) {
 		return false, "Provider Stub (Not a proxy)"
 	}
 	if strings.Contains(resp, "not available in your region") || strings.Contains(resp, "app-unavailable-in-region") {
 		return false, "Regional Block (Cursor)"
 	}
-	if strings.Contains(resp, "just a moment") || strings.Contains(resp, "challenge-platform") ||
-		strings.Contains(resp, "verify you are human") || strings.Contains(resp, "turnstile") ||
-		strings.Contains(resp, "403 forbidden") || strings.Contains(resp, "cf-mitigated") {
+	if isCloudflareChallenge(resp) || httpStatusCode(resp) == 403 {
 		return false, "Cloudflare Captcha Challenge (Blocked)"
 	}
 	if strings.Contains(resp, "server: cloudflare") || strings.Contains(resp, "cf-ray") || strings.Contains(resp, "cursor") {
@@ -370,6 +372,238 @@ func (p *Prober) checkCursor(ip string) (bool, string) {
 	}
 
 	return false, "Non-Cursor Gateway"
+}
+
+func (p *Prober) checkCopilot(ip string) (bool, string) {
+	const host = "api.githubcopilot.com"
+	req := "GET /_ping HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: GitHubCopilotChat/0.22.0\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+	resp, fail := p.tlsExchange(ip, host, req, "GitHub Copilot", 8*1024)
+	if fail != "" {
+		return false, fail
+	}
+	return classifyCopilot(resp)
+}
+
+func classifyCopilot(resp string) (bool, string) {
+	status := httpStatusCode(resp)
+	if status == 0 {
+		return false, "Malformed HTTP response"
+	}
+	if isProviderStub(resp) {
+		return false, "Provider Stub (Not a proxy)"
+	}
+	if isRegionBlocked(resp, status) {
+		return false, "Regional Block (GitHub Copilot)"
+	}
+	if isCloudflareChallenge(resp) || status == 429 {
+		return false, "Rate-limited / Challenge (Blocked)"
+	}
+	isGitHub := strings.Contains(resp, "x-github-request-id") ||
+		strings.Contains(resp, "x-github-backend") ||
+		strings.Contains(resp, "server: github.com")
+	if !isGitHub {
+		return false, "Non-GitHub Copilot Gateway"
+	}
+	if status == 403 {
+		return false, "Access Denied by GitHub (403)"
+	}
+	if status >= 200 && status < 500 {
+		return true, "Clean GitHub Copilot Gateway"
+	}
+	return false, fmt.Sprintf("GitHub Copilot upstream error (HTTP %d)", status)
+}
+
+func (p *Prober) checkWindsurf(ip string) (bool, string) {
+	const host = "windsurf.com"
+	req := "GET / HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)\r\nAccept: text/html\r\nConnection: close\r\n\r\n"
+	resp, fail := p.tlsExchange(ip, host, req, "Windsurf", 16*1024)
+	if fail != "" {
+		return false, fail
+	}
+	return classifyWindsurf(resp)
+}
+
+func classifyWindsurf(resp string) (bool, string) {
+	status := httpStatusCode(resp)
+	if status == 0 {
+		return false, "Malformed HTTP response"
+	}
+	if isProviderStub(resp) {
+		return false, "Provider Stub (Not a proxy)"
+	}
+	if isRegionBlocked(resp, status) {
+		return false, "Regional Block (Windsurf)"
+	}
+	if isCloudflareChallenge(resp) || status == 429 || strings.Contains(resp, "x-vercel-mitigated: challenge") {
+		return false, "Bot Challenge (Blocked)"
+	}
+	if status == 403 {
+		return false, "Access Denied (403)"
+	}
+	isWindsurf := strings.Contains(resp, "server: vercel") ||
+		strings.Contains(resp, "x-vercel-id") ||
+		strings.Contains(resp, "windsurf") ||
+		strings.Contains(resp, "codeium")
+	if isWindsurf && status >= 200 && status < 400 {
+		return true, "Clean Windsurf Gateway"
+	}
+	return false, "Non-Windsurf Gateway"
+}
+
+func (p *Prober) checkGrok(ip string) (bool, string) {
+	const host = "grok.com"
+	req := "GET / HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36\r\nAccept: text/html\r\nConnection: close\r\n\r\n"
+	resp, fail := p.tlsExchange(ip, host, req, "Grok", 16*1024)
+	if fail != "" {
+		return false, fail
+	}
+	return classifyGrok(resp)
+}
+
+func classifyGrok(resp string) (bool, string) {
+	status := httpStatusCode(resp)
+	if status == 0 {
+		return false, "Malformed HTTP response"
+	}
+	if isProviderStub(resp) {
+		return false, "Provider Stub (Not a proxy)"
+	}
+	// Region check must precede challenge detection: xAI's region-block page
+	// embeds Cloudflare's passive jsd script under /cdn-cgi/challenge-platform/.
+	if isRegionBlocked(resp, status) {
+		return false, "Regional Block (xAI)"
+	}
+	if isCloudflareChallenge(resp) || status == 429 {
+		return false, "Cloudflare Captcha Challenge (Blocked)"
+	}
+	if status == 403 {
+		return false, "Access Denied (403)"
+	}
+	isGrok := strings.Contains(resp, "server: cloudflare") ||
+		strings.Contains(resp, "cf-ray") ||
+		strings.Contains(resp, "grok")
+	if isGrok && status >= 200 && status < 400 {
+		return true, "Clean Grok Gateway"
+	}
+	return false, "Non-Grok Gateway"
+}
+
+// tlsExchange dials ip:443, completes a TLS handshake whose certificate must be
+// valid for serverName (no InsecureSkipVerify), sends rawReq and returns the
+// lowercased response (headers plus up to limit bytes in total). A non-empty
+// failure reason is returned when any stage fails.
+func (p *Prober) tlsExchange(ip, serverName, rawReq, certLabel string, limit int) (string, string) {
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, "443"), p.Timeout)
+	if err != nil {
+		return "", "TCP Timeout"
+	}
+	defer conn.Close()
+
+	tlsConn := tls.Client(conn, &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12})
+	_ = tlsConn.SetDeadline(time.Now().Add(p.Timeout))
+	if err := tlsConn.Handshake(); err != nil {
+		return "", fmt.Sprintf("TLS Invalid (Not %s cert)", certLabel)
+	}
+	defer tlsConn.Close()
+
+	if _, err := tlsConn.Write([]byte(rawReq)); err != nil {
+		return "", "HTTP Write error"
+	}
+
+	var respBuilder strings.Builder
+	buf := make([]byte, 4096)
+	for respBuilder.Len() < limit {
+		n, err := tlsConn.Read(buf)
+		if n > 0 {
+			respBuilder.Write(buf[:n])
+		}
+		if err != nil {
+			break
+		}
+	}
+	if respBuilder.Len() == 0 {
+		return "", "Empty HTTP response"
+	}
+	return strings.ToLower(respBuilder.String()), ""
+}
+
+// httpStatusCode extracts the numeric status from a raw (lowercased) HTTP/1.x
+// response. Returns 0 when the status line is missing or malformed.
+func httpStatusCode(resp string) int {
+	if !strings.HasPrefix(resp, "http/") {
+		return 0
+	}
+	sp := strings.IndexByte(resp, ' ')
+	if sp < 0 || len(resp) < sp+4 {
+		return 0
+	}
+	code := 0
+	for _, c := range resp[sp+1 : sp+4] {
+		if c < '0' || c > '9' {
+			return 0
+		}
+		code = code*10 + int(c-'0')
+	}
+	return code
+}
+
+// splitHTTP separates raw response headers from the (possibly partial) body.
+func splitHTTP(resp string) (head, body string) {
+	if idx := strings.Index(resp, "\r\n\r\n"); idx >= 0 {
+		return resp[:idx], resp[idx+4:]
+	}
+	return resp, ""
+}
+
+// isProviderStub detects Smart DNS providers that answer with their own stub
+// instead of forwarding to the real origin (e.g. comss "direct" placeholder).
+// Matches the body only, so headers such as "Location: .../redirect" do not trigger it.
+func isProviderStub(resp string) bool {
+	if strings.Contains(resp, "comss.one") {
+		return true
+	}
+	if strings.TrimSpace(resp) == "direct" {
+		return true
+	}
+	_, body := splitHTTP(resp)
+	b := strings.TrimSpace(body)
+	return b == "direct" || strings.HasPrefix(b, "6\r\ndirect\r\n")
+}
+
+// isCloudflareChallenge detects interactive/managed bot challenges. The passive
+// "/cdn-cgi/challenge-platform/scripts/jsd/" beacon present on ordinary pages is
+// intentionally not treated as a challenge.
+func isCloudflareChallenge(resp string) bool {
+	return strings.Contains(resp, "cf-mitigated: challenge") ||
+		strings.Contains(resp, "<title>just a moment") ||
+		strings.Contains(resp, "just a moment...") ||
+		strings.Contains(resp, "verify you are human") ||
+		strings.Contains(resp, "cf_chl_opt") ||
+		strings.Contains(resp, "/cdn-cgi/challenge-platform/h/") ||
+		strings.Contains(resp, "challenges.cloudflare.com/turnstile/v0/api.js")
+}
+
+// isRegionBlocked detects geo-restriction responses from AI vendors.
+func isRegionBlocked(resp string, status int) bool {
+	if status == 451 {
+		return true
+	}
+	markers := []string{
+		"not available in your region",
+		"not available in your country",
+		"unavailable in your region",
+		"app-unavailable-in-region",
+		"unsupported_country",
+		"unsupported country",
+		"region is not supported",
+		"country is not supported",
+	}
+	for _, m := range markers {
+		if strings.Contains(resp, m) {
+			return true
+		}
+	}
+	return false
 }
 
 func getDomainForTarget(target domain.ServiceTarget) string {
@@ -384,9 +618,21 @@ func getDomainForTarget(target domain.ServiceTarget) string {
 		return "daily-cloudcode-pa.googleapis.com"
 	case domain.TargetCursor:
 		return "cursor.com"
+	case domain.TargetCopilot:
+		return "api.githubcopilot.com"
+	case domain.TargetWindsurf:
+		return "windsurf.com"
+	case domain.TargetGrok:
+		return "grok.com"
 	default:
 		return "gemini.google.com"
 	}
+}
+
+// RepresentativeDomain returns the canonical domain used to probe and diagnose
+// a concrete AI target (the same domain used for TLS ServerName verification).
+func RepresentativeDomain(target domain.ServiceTarget) string {
+	return getDomainForTarget(target)
 }
 
 // ProbeAllProvidersStream probes each provider concurrently and invokes onProviderDone
