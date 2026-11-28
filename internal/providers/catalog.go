@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -140,8 +141,8 @@ var defaultProviders = []domain.Provider{
 		Name:        "DNS-AI.RU (Прямой Smart DNS)",
 		Kind:        domain.KindDoH,
 		Endpoint:    "https://dns.dns-ai.ru/dns-query",
-		FallbackIPs: []string{"192.144.59.14", "186.246.49.127"},
-		Gateways:    []string{"192.144.59.14", "186.246.49.127"},
+		FallbackIPs: []string{"194.87.196.13", "45.15.184.29"},
+		Gateways:    []string{"194.87.196.13", "45.15.184.29"},
 		Enabled:     true,
 		IsCustom:    false,
 	},
@@ -187,17 +188,28 @@ var defaultProviders = []domain.Provider{
 	},
 }
 
+const (
+	// DefaultRefreshInterval defines how often the online provider catalog is refreshed.
+	DefaultRefreshInterval = 24 * time.Hour
+	// DefaultCatalogURL is the remote registry URL for bypass DNS providers.
+	DefaultCatalogURL = "https://dns.quic.best/data.js"
+)
+
 // Manager handles in-memory and persisted user providers.
 type Manager struct {
-	mu         sync.RWMutex
-	providers  []domain.Provider
-	deletedIDs map[string]bool
-	cfgPath    string
+	mu           sync.RWMutex
+	providers    []domain.Provider
+	deletedIDs   map[string]bool
+	cfgPath      string
+	catalogURL   string
+	httpClient   *http.Client
+	lastSyncedAt time.Time
 }
 
 type persistedCatalog struct {
-	Providers  []domain.Provider `json:"providers"`
-	DeletedIDs []string          `json:"deleted_ids,omitempty"`
+	Providers    []domain.Provider `json:"providers"`
+	DeletedIDs   []string          `json:"deleted_ids,omitempty"`
+	LastSyncedAt time.Time         `json:"last_synced_at,omitempty"`
 }
 
 // NewManager creates a provider manager, restoring custom additions and edits from disk.
@@ -206,6 +218,8 @@ func NewManager() *Manager {
 		providers:  append([]domain.Provider(nil), defaultProviders...),
 		deletedIDs: make(map[string]bool),
 		cfgPath:    getConfigFilePath(),
+		catalogURL: DefaultCatalogURL,
+		httpClient: &http.Client{Timeout: 6 * time.Second},
 	}
 	m.loadPersisted()
 	return m
@@ -298,14 +312,26 @@ func (m *Manager) Reset() error {
 
 	m.providers = append([]domain.Provider(nil), defaultProviders...)
 	m.deletedIDs = make(map[string]bool)
+	m.lastSyncedAt = time.Time{}
 	_ = os.Remove(m.cfgPath)
 	return nil
 }
 
 // SyncOnlineCatalog fetches the latest bypass DNS directory from online registry.
 func (m *Manager) SyncOnlineCatalog() (int, error) {
-	client := &http.Client{Timeout: 6 * time.Second}
-	resp, err := client.Get("https://dns.quic.best/data.js")
+	m.mu.RLock()
+	client := m.httpClient
+	catalogURL := m.catalogURL
+	m.mu.RUnlock()
+
+	if client == nil {
+		client = &http.Client{Timeout: 6 * time.Second}
+	}
+	if catalogURL == "" {
+		catalogURL = DefaultCatalogURL
+	}
+
+	resp, err := client.Get(catalogURL)
 	if err != nil {
 		return 0, fmt.Errorf("fetch online catalog: %w", err)
 	}
@@ -393,8 +419,53 @@ func (m *Manager) SyncOnlineCatalog() (int, error) {
 		}
 	}
 
+	m.lastSyncedAt = time.Now()
 	_ = m.savePersistedLocked()
 	return updatedCount, nil
+}
+
+// RefreshIfStale syncs the online catalog only when maxAge has elapsed since the last sync.
+func (m *Manager) RefreshIfStale(maxAge time.Duration) (int, bool, error) {
+	if maxAge <= 0 {
+		maxAge = DefaultRefreshInterval
+	}
+
+	m.mu.RLock()
+	last := m.lastSyncedAt
+	m.mu.RUnlock()
+
+	if !last.IsZero() && time.Since(last) < maxAge {
+		return 0, false, nil
+	}
+
+	count, err := m.SyncOnlineCatalog()
+	return count, true, err
+}
+
+// StartAutoRefresh runs an initial staleness check and periodically refreshes the catalog in the background.
+func (m *Manager) StartAutoRefresh(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = DefaultRefreshInterval
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	go func() {
+		_, _, _ = m.RefreshIfStale(interval)
+
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_, _, _ = m.RefreshIfStale(interval)
+			}
+		}
+	}()
 }
 
 func getConfigFilePath() string {
@@ -421,6 +492,7 @@ func (m *Manager) loadPersisted() {
 	var catalog persistedCatalog
 	if err := json.Unmarshal(data, &catalog); err == nil {
 		loaded = catalog.Providers
+		m.lastSyncedAt = catalog.LastSyncedAt
 		for _, id := range catalog.DeletedIDs {
 			if id != "" {
 				m.deletedIDs[id] = true
@@ -465,8 +537,9 @@ func (m *Manager) savePersistedLocked() error {
 	sort.Strings(deleted)
 
 	payload := persistedCatalog{
-		Providers:  m.providers,
-		DeletedIDs: deleted,
+		Providers:    m.providers,
+		DeletedIDs:   deleted,
+		LastSyncedAt: m.lastSyncedAt,
 	}
 	data, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {

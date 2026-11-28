@@ -450,3 +450,32 @@ func TestTestProvidersList_EmitsProgressProviderAndDone(t *testing.T) {
 			sawProgressZero, sawProgressOne, sawProvider, sawDoneNotCancelled)
 	}
 }
+
+func TestApp_SetUpstreamProxy(t *testing.T) {
+	app, _, _ := newTestApp(t, newFakeHostsManager())
+
+	st, err := app.SetUpstreamProxy("socks5://user:pass@127.0.0.1:1080")
+	if err != nil {
+		t.Fatalf("SetUpstreamProxy valid failed: %v", err)
+	}
+	if st.UpstreamProxy != "socks5://user:pass@127.0.0.1:1080" {
+		t.Fatalf("expected UpstreamProxy to be set, got %q", st.UpstreamProxy)
+	}
+
+	if _, err := app.SetUpstreamProxy("ftp://127.0.0.1:21"); err == nil {
+		t.Fatal("expected error for unsupported scheme")
+	}
+
+	// Verify valid value was preserved after failed update, then clear it.
+	if got := app.GetStatus().UpstreamProxy; got != "socks5://user:pass@127.0.0.1:1080" {
+		t.Fatalf("expected previous UpstreamProxy preserved, got %q", got)
+	}
+
+	st, err = app.SetUpstreamProxy("")
+	if err != nil {
+		t.Fatalf("SetUpstreamProxy clear failed: %v", err)
+	}
+	if st.UpstreamProxy != "" {
+		t.Fatalf("expected empty UpstreamProxy after clear, got %q", st.UpstreamProxy)
+	}
+}

@@ -255,13 +255,14 @@ const (
 
 // ServiceRoute represents the configured routing for a specific AI service.
 type ServiceRoute struct {
-	Target       ServiceTarget `json:"target"`
-	Enabled      bool          `json:"enabled"`
-	ProviderID   string        `json:"provider_id"` // "auto" or specific provider ID
-	ProviderName string        `json:"provider_name"`
-	IP           string        `json:"ip"`
-	LatencyMs    int64         `json:"latency_ms"`
-	Error        string        `json:"error,omitempty"` // per-service failure reason (e.g. "Нет подходящих DNS")
+	Target        ServiceTarget `json:"target"`
+	Enabled       bool          `json:"enabled"`
+	ProviderID    string        `json:"provider_id"` // "auto" or specific provider ID
+	ProviderName  string        `json:"provider_name"`
+	IP            string        `json:"ip"`
+	LatencyMs     int64         `json:"latency_ms"`
+	Error         string        `json:"error,omitempty"` // per-service failure reason (e.g. "Нет подходящих DNS")
+	UpstreamProxy string        `json:"upstream_proxy,omitempty"`
 }
 
 // RouteState represents the live status of the system routing.
@@ -280,5 +281,6 @@ type RouteState struct {
 	HostsPath      string                         `json:"hosts_path"`
 	ProxyRunning   bool                           `json:"proxy_running"`
 	ProxyAddr      string                         `json:"proxy_addr"`
+	UpstreamProxy  string                         `json:"upstream_proxy,omitempty"`
 	FailedTargets  map[ServiceTarget]string       `json:"failed_targets,omitempty"`
 }

@@ -25,6 +25,8 @@ export function RemoveCustomProvider(arg1:string):Promise<void>;
 
 export function ResetDefaultProviders():Promise<void>;
 
+export function SetUpstreamProxy(arg1:string):Promise<domain.RouteState>;
+
 export function SyncCatalog():Promise<number>;
 
 export function TestProviders(arg1:domain.ServiceTarget):Promise<Array<domain.ProbeResult>>;

@@ -9,6 +9,7 @@
     ApplyRoutes,
     ClearRoutes,
     ToggleProxy,
+    SetUpstreamProxy,
     AddCustomProvider,
     UpdateProvider,
     ToggleProvider,
@@ -57,8 +58,12 @@
     hosts_path: '',
     proxy_running: false,
     proxy_addr: '',
+    upstream_proxy: '',
     failed_targets: {}
   });
+
+  let upstreamProxyInput = '';
+  let isSavingUpstream = false;
 
   let providers: domain.Provider[] = [];
   let probeResults: domain.ProbeResult[] = [];
@@ -452,6 +457,7 @@
   async function refreshState() {
     try {
       status = await GetStatus();
+      upstreamProxyInput = status.upstream_proxy || '';
       syncTargetProvidersFromStatus(status);
     } catch (err: any) {
       errorMessage = String(err);
@@ -627,6 +633,24 @@
       errorMessage = String(err);
     } finally {
       isTogglingProxy = false;
+    }
+  }
+
+  async function handleSaveUpstreamProxy() {
+    isSavingUpstream = true;
+    errorMessage = '';
+    try {
+      status = await SetUpstreamProxy(upstreamProxyInput.trim());
+      upstreamProxyInput = status.upstream_proxy || '';
+      if (upstreamProxyInput) {
+        showNotice('Внешний upstream-прокси сохранён', 3000);
+      } else {
+        showNotice('Внешний upstream-прокси отключён', 3000);
+      }
+    } catch (err: any) {
+      errorMessage = String(err);
+    } finally {
+      isSavingUpstream = false;
     }
   }
 
@@ -1008,6 +1032,22 @@
             <p class="proxy-desc">
               Запускает локальный HTTP CONNECT прокси на <code>127.0.0.1:2080</code>. Маршрутизирует запросы нейросетей через чистые шлюзы без изменения файла hosts.
             </p>
+            <div class="proxy-upstream">
+              <input
+                type="text"
+                class="proxy-upstream-input"
+                bind:value={upstreamProxyInput}
+                placeholder="Внешний upstream-прокси (socks5://user:pass@host:1080 или http://...)"
+                aria-label="Внешний upstream-прокси"
+              />
+              <button
+                class="btn-upstream-save"
+                disabled={isSavingUpstream}
+                on:click={handleSaveUpstreamProxy}
+              >
+                {isSavingUpstream ? 'Сохранение...' : 'Применить'}
+              </button>
+            </div>
           </div>
 
           <div class="proxy-actions">
@@ -1868,6 +1908,49 @@
     border-radius: 4px;
     color: var(--primary-hover);
     font-size: 11px;
+  }
+
+  .proxy-upstream {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 10px;
+  }
+
+  .proxy-upstream-input {
+    flex: 1;
+    min-width: 240px;
+    background-color: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+    color: var(--text-primary);
+    font-size: 12px;
+    outline: none;
+  }
+
+  .proxy-upstream-input:focus {
+    border-color: var(--primary);
+  }
+
+  .btn-upstream-save {
+    background-color: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 12px;
+    color: var(--text-primary);
+    font-size: 12px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .btn-upstream-save:hover:not(:disabled) {
+    border-color: var(--primary);
+  }
+
+  .btn-upstream-save:disabled {
+    opacity: 0.6;
+    cursor: default;
   }
 
   .proxy-actions {

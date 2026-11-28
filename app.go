@@ -57,6 +57,7 @@ func NewApp() *App {
 // startup is called when the app starts.
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	a.providersMgr.StartAutoRefresh(ctx, providers.DefaultRefreshInterval)
 }
 
 func (a *App) emitEvent(eventName string, optionalData ...interface{}) {
@@ -138,6 +139,7 @@ func (a *App) GetStatus() domain.RouteState {
 		HostsPath:     a.hostsMgr.GetHostsPath(),
 		ProxyRunning:  proxyRunning,
 		ProxyAddr:     proxyAddr,
+		UpstreamProxy: a.proxyServer.GetUpstreamProxy(),
 		FailedTargets: failedTargets,
 	}
 
@@ -711,6 +713,14 @@ func (a *App) ResetDefaultProviders() error {
 // SyncCatalog pulls latest online smart DNS servers and updates the local registry.
 func (a *App) SyncCatalog() (int, error) {
 	return a.providersMgr.SyncOnlineCatalog()
+}
+
+// SetUpstreamProxy configures the optional external upstream proxy URL (HTTP/HTTPS or SOCKS5).
+func (a *App) SetUpstreamProxy(proxyURL string) (domain.RouteState, error) {
+	if err := a.proxyServer.SetUpstreamProxy(proxyURL); err != nil {
+		return a.GetStatus(), fmt.Errorf("некорректный URL внешнего прокси: %w", err)
+	}
+	return a.GetStatus(), nil
 }
 
 // ToggleProxy enables or disables embedded local HTTP CONNECT proxy.

@@ -46,6 +46,10 @@ export function ResetDefaultProviders() {
   return window['go']['main']['App']['ResetDefaultProviders']();
 }
 
+export function SetUpstreamProxy(arg1) {
+  return window['go']['main']['App']['SetUpstreamProxy'](arg1);
+}
+
 export function SyncCatalog() {
   return window['go']['main']['App']['SyncCatalog']();
 }

@@ -2,9 +2,12 @@ package providers
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"airoute/internal/domain"
 )
@@ -206,5 +209,69 @@ func TestProvidersManager_LoadLegacyArrayFormat(t *testing.T) {
 	p, ok := mgr.GetByID("legacy-custom")
 	if !ok || !p.IsCustom {
 		t.Fatalf("expected legacy-custom to be loaded with IsCustom=true, got ok=%v p=%+v", ok, p)
+	}
+}
+
+func TestDefaultProviders_DNSAIEndpoints(t *testing.T) {
+	mgr := newTestManager(filepath.Join(t.TempDir(), "custom.json"))
+	p, ok := mgr.GetByID("dns-ai")
+	if !ok {
+		t.Fatal("expected dns-ai provider in defaultProviders")
+	}
+	want := []string{"194.87.196.13", "45.15.184.29"}
+	if len(p.FallbackIPs) != len(want) {
+		t.Fatalf("expected FallbackIPs %v, got %v", want, p.FallbackIPs)
+	}
+	for i, ip := range want {
+		if p.FallbackIPs[i] != ip {
+			t.Errorf("FallbackIPs[%d] = %q, want %q", i, p.FallbackIPs[i], ip)
+		}
+		if i >= len(p.Gateways) || p.Gateways[i] != ip {
+			t.Errorf("Gateways = %v, want %v", p.Gateways, want)
+		}
+	}
+}
+
+func TestProvidersManager_RefreshIfStale(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		_, _ = w.Write([]byte(`const dns = [{ name: 'Test Bypass', region: 'bypass', ipv4: ['194.87.196.13'], doh: 'https://test.example/dns-query' }];`))
+	}))
+	defer srv.Close()
+
+	cfgFile := filepath.Join(t.TempDir(), "catalog.json")
+	mgr := newTestManager(cfgFile)
+	mgr.catalogURL = srv.URL
+	mgr.httpClient = srv.Client()
+
+	// 1. Initial call should sync because lastSyncedAt is zero.
+	count, refreshed, err := mgr.RefreshIfStale(24 * time.Hour)
+	if err != nil {
+		t.Fatalf("RefreshIfStale failed: %v", err)
+	}
+	if !refreshed || count != 1 || calls != 1 {
+		t.Fatalf("expected refreshed=true count=1 calls=1, got refreshed=%v count=%d calls=%d", refreshed, count, calls)
+	}
+
+	// 2. Immediate second call should be skipped as fresh.
+	count, refreshed, err = mgr.RefreshIfStale(24 * time.Hour)
+	if err != nil {
+		t.Fatalf("second RefreshIfStale failed: %v", err)
+	}
+	if refreshed || count != 0 || calls != 1 {
+		t.Fatalf("expected skipped refresh, got refreshed=%v count=%d calls=%d", refreshed, count, calls)
+	}
+
+	// 3. Reload from disk: lastSyncedAt should be persisted and still fresh.
+	reloaded := newTestManager(cfgFile)
+	reloaded.catalogURL = srv.URL
+	reloaded.httpClient = srv.Client()
+	_, refreshed, err = reloaded.RefreshIfStale(24 * time.Hour)
+	if err != nil {
+		t.Fatalf("reloaded RefreshIfStale failed: %v", err)
+	}
+	if refreshed || calls != 1 {
+		t.Fatalf("expected persisted timestamp to skip refresh, got refreshed=%v calls=%d", refreshed, calls)
 	}
 }
