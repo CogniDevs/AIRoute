@@ -88,8 +88,8 @@ func TestDefaultProviders_Pereval(t *testing.T) {
 	if len(p.FallbackIPs) != 1 || p.FallbackIPs[0] != "153.80.200.170" {
 		t.Errorf("unexpected FallbackIPs: %v", p.FallbackIPs)
 	}
-	if len(p.Gateways) != 8 {
-		t.Errorf("expected 8 gateways for pereval, got %d", len(p.Gateways))
+	if len(p.Gateways) != 7 {
+		t.Errorf("expected 7 gateways for pereval, got %d", len(p.Gateways))
 	}
 }
 

@@ -18,7 +18,6 @@
   } from '../wailsjs/go/main/App.js';
   import { EventsOn, EventsOff } from '../wailsjs/runtime/runtime.js';
   import { domain } from '../wailsjs/go/models';
-  import logoImg from './assets/images/logo-universal.png';
 
   type Tab = 'routes' | 'servers' | 'settings';
   let activeTab: Tab = 'routes';
@@ -766,14 +765,6 @@
 <div class="app-layout">
   <!-- Minimalist Header -->
   <header class="navbar">
-    <div class="brand">
-      <img class="brand-logo" src={logoImg} alt="AIRoute Logo" />
-      <div class="brand-meta">
-        <span class="brand-title">AIRoute</span>
-        <span class="brand-badge">Hosts Patcher</span>
-      </div>
-    </div>
-
     <nav class="nav-links">
       <button class="nav-item" class:active={activeTab === 'routes'} on:click={() => activeTab = 'routes'}>
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
@@ -1405,48 +1396,11 @@
   /* Header */
   .navbar {
     display: flex;
-    justify-content: space-between;
+    justify-content: center;
     align-items: center;
     padding: 12px 24px;
     background-color: var(--bg-surface);
     border-bottom: 1px solid var(--border);
-  }
-
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-
-  .brand-logo {
-    width: 26px;
-    height: 26px;
-    border-radius: 6px;
-    object-fit: contain;
-  }
-
-  .brand-meta {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .brand-title {
-    font-size: 17px;
-    font-weight: 700;
-    color: var(--text-primary);
-    letter-spacing: -0.3px;
-  }
-
-  .brand-badge {
-    font-size: 10px;
-    font-weight: 700;
-    color: var(--primary);
-    background-color: var(--primary-glow);
-    padding: 2px 7px;
-    border-radius: 4px;
-    text-transform: uppercase;
-    letter-spacing: 0.5px;
   }
 
   .nav-links {
@@ -1639,6 +1593,10 @@
     background-color: var(--primary);
     color: #fff;
   }
+  .btn-action.primary :global(.mini-spinner) {
+    border-color: rgba(255, 255, 255, 0.35);
+    border-top-color: #ffffff;
+  }
   .btn-action.primary:hover { background-color: var(--primary-hover); }
 
   .btn-action.secondary {
@@ -1692,6 +1650,7 @@
     align-items: flex-start;
     gap: 14px;
     flex: 1;
+    min-width: 0;
   }
 
   /* Custom Checkbox */
@@ -1778,6 +1737,8 @@
     color: var(--success);
     padding: 1px 6px;
     border-radius: 4px;
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .service-domains {
@@ -1788,6 +1749,7 @@
   .current-route-info {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 6px;
     font-size: 12px;
     margin-top: 3px;
@@ -1797,6 +1759,7 @@
     color: var(--primary-hover);
     font-family: monospace;
     font-weight: 500;
+    white-space: nowrap;
   }
 
   .route-prov {
@@ -1809,6 +1772,7 @@
     background-color: var(--success-bg);
     padding: 1px 6px;
     border-radius: 4px;
+    white-space: nowrap;
   }
 
   .route-inactive {
@@ -1836,16 +1800,26 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    min-width: 270px;
+    width: 280px;
+    min-width: 280px;
+    max-width: 280px;
+    flex-shrink: 0;
   }
 
   .sel-label {
     font-size: 12px;
     color: var(--text-secondary);
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .service-selector select {
     flex: 1;
+    min-width: 0;
+    width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   /* Proxy Banner */
@@ -2370,6 +2344,7 @@
     }
     .service-selector {
       min-width: 0;
+      max-width: none;
       width: 100%;
     }
     .provider-row {

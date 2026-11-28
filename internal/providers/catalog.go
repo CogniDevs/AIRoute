@@ -181,7 +181,7 @@ var defaultProviders = []domain.Provider{
 		Kind:        domain.KindDoH,
 		Endpoint:    "https://free.pereval.top/dns-query",
 		FallbackIPs: []string{"153.80.200.170"},
-		Gateways:    []string{"144.31.159.147", "162.35.51.217", "162.35.51.215", "144.31.159.229", "144.31.159.235", "144.31.159.185", "151.247.25.123", "153.80.200.170"},
+		Gateways:    []string{"144.31.159.147", "162.35.51.217", "162.35.51.215", "144.31.159.229", "144.31.159.235", "144.31.159.185", "153.80.200.170"},
 		Enabled:     true,
 		IsCustom:    false,
 	},

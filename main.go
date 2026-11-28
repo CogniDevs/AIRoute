@@ -55,7 +55,7 @@ func main() {
 	app := NewApp()
 
 	err := wails.Run(&options.App{
-		Title:     "AIRoute — Smart AI Hosts Patcher",
+		Title:     "AIRoute",
 		Width:     840,
 		Height:    740,
 		MinWidth:  680,
