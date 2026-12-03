@@ -4,7 +4,7 @@
 
 ## Overview
 
-**AIRoute** (binary `air`) decouples network routing from heavy background proxy daemons. It operates at the operating system hosts level with atomic updates and automated DNS cache flushing, providing instant direct connectivity to blocked or rate-limited AI endpoints.
+**AIRoute** (binary `air`) routes AI service and IDE traffic via atomic OS `hosts` updates, Smart DNS, and a local fail-closed proxy gateway without a system-wide VPN.
 
 ## Features
 
@@ -15,7 +15,7 @@
   - **ChatGPT & OpenAI** (`chatgpt.com`, `api.openai.com`, `oaistatic.com`)
   - **Antigravity IDE** (`cloudcode-pa.googleapis.com`, `aicode.googleapis.com`)
   - **Cursor IDE** (`cursor.com`, `api2.cursor.sh`)
-- **Built-in Gateway Pool**: Includes verified, low-latency Smart DNS providers:
+- **Built-in Gateway Pool**: Includes Smart DNS providers:
   - `DNS-AI.RU` (Encrypted DoH/DoT/DoQ, GeoIP bypass)
   - `GeoHide`
   - `MagicDNS`
@@ -26,7 +26,7 @@
 - **AI Agents & Kill-Switch**: Built-in discovery and per-app proxy routing for **Antigravity**, **Cursor**, **Codex CLI**, **Claude Code**, and **Claude Desktop**, with optional Windows Firewall outbound kill-switch.
 - **Conflict Diagnostics**: Detects active TUN/VPN tunnels (including split `0.0.0.0/1 + 128.0.0.0/1` routes), foreign proxy env variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`), conflicting hosts entries, and FakeIP (`198.18.0.0/15`) responses.
 - **Custom Resolvers**: Add and persist custom DoH (DNS-over-HTTPS) or standard UDP DNS endpoints.
-- **Modern Minimalist Desktop UI**: Built with Wails v2, Go, Svelte, and TypeScript. Dark theme, zero horizontal overflow, and vector SVG iconography.
+- **Desktop UI**: Built with Wails v2, Go, Svelte, and TypeScript (dark theme, vector SVG icons).
 
 ## Using External Proxies & VPN Compatibility
 

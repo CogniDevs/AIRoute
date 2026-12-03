@@ -4,24 +4,24 @@
 
 ## Обзор
 
-**AIRoute** — универсальный легковесный Smart DNS и hosts-маршрутизатор для прямого доступа к зарубежным нейросетям (Google Gemini, Claude AI, ChatGPT, Antigravity IDE, Cursor) без использования VPN, сторонних прокси-клиентов и фоновых служб.
+**AIRoute** (бинарник `air`) маршрутизирует трафик к AI-сервисам и IDE (Google Gemini, Claude AI, ChatGPT, Antigravity IDE, Cursor) через системный файл `hosts`, Smart DNS и локальный fail-closed прокси-шлюз без системного VPN.
 
 ## Возможности
 
-- **Маршрутизация без фоновых служб (Zero-RAM)**: управление системным файлом hosts с атомарным обновлением внутри изолированных маркеров (`# === AIROUTE START ===`). В пассивном режиме утилита потребляет 0 МБ RAM.
+- **Маршрутизация без фоновых служб (Zero-RAM)**: атомарно обновляет системный файл `hosts` внутри маркеров (`# === AIROUTE START ===`) и потребляет 0 МБ RAM в простое.
 - **Готовые профили экосистем**:
   - **Google Gemini и AI Studio** (`gemini.google.com`, `aistudio.google.com`)
   - **Claude AI и Anthropic API** (`claude.ai`, `api.anthropic.com`)
   - **ChatGPT и OpenAI API** (`chatgpt.com`, `api.openai.com`)
   - **Antigravity IDE** (`cloudcode-pa.googleapis.com`, `aicode.googleapis.com`)
   - **Cursor IDE** (`cursor.com`, `api2.cursor.sh`)
-- **Проверенный пул шлюзов**: интеграция с DNS-AI.RU, GeoHide, MagicDNS, Bezmezhau и Zapret с автоматическим замером задержки (RTT / пинг).
+- **Встроенный пул шлюзов**: поддержка DNS-AI.RU, GeoHide, MagicDNS, Bezmezhau и Zapret с автоматическим замером задержки (RTT).
 - **Валидация TLS**: проверка подлинности сертификатов Google, Cloudflare и OpenAI с фильтрацией капчи и заглушек.
 - **Прокси-щит (HTTP / HTTPS / SOCKS5 / SOCKS5H)**: локальный шлюз (`127.0.0.1:2080`, с выбором порта) со строгой защитой **fail-closed** (при падении внешнего прокси трафик не уходит напрямую с реальным IP). Поддерживает ввод в формате `ip:port:user:pass`, `user:pass@ip:port` и полные URL, а также проверку прокси по каждому AI-сервису.
 - **AI-агенты и Kill-Switch**: автообнаружение и привязка прокси для **Antigravity**, **Cursor**, **Codex CLI**, **Claude Code** и **Claude Desktop** + опциональный Kill-Switch через брандмауэр Windows.
 - **Диагностика конфликтов**: проверка активных VPN/TUN-туннелей (включая split-маршруты `0.0.0.0/1 + 128.0.0.0/1`), сторонних переменных прокси (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`), посторонних записей в `hosts` и фильтрация FakeIP (`198.18.0.0/15`).
 - **Пользовательские DNS**: поддержка добавления и сохранения собственных DoH (DNS-over-HTTPS) и стандартных DNS-серверов.
-- **Минималистичный темный интерфейс**: быстрое включение в один клик, нативные векторные иконки и разделение режимов по вкладкам.
+- **Десктопный интерфейс**: тёмная тема, векторные SVG-иконки и разделение режимов по вкладкам (Wails v2, Go, Svelte, TypeScript).
 
 ## Использование внешних прокси и совместимость с VPN
 
