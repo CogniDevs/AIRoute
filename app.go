@@ -9,11 +9,15 @@ import (
 	"sync"
 	"time"
 
+	"airoute/internal/apps"
+	"airoute/internal/autostart"
+	"airoute/internal/diagnostics"
 	"airoute/internal/domain"
 	"airoute/internal/hosts"
 	"airoute/internal/probe"
 	"airoute/internal/providers"
 	"airoute/internal/proxy"
+	"airoute/internal/tray"
 
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
@@ -27,7 +31,9 @@ type hostsManager interface {
 
 // App struct manages core backend services and bridges with Wails frontend.
 type App struct {
+	ctxMu        sync.RWMutex
 	ctx          context.Context
+	pendingShow  bool
 	providersMgr *providers.Manager
 	hostsMgr     hostsManager
 	prober       *probe.Prober
@@ -40,6 +46,10 @@ type App struct {
 	probeMu     sync.Mutex
 	probeCancel context.CancelFunc
 	probeSeq    uint64
+
+	trayMgr  *tray.Manager
+	quitMu   sync.Mutex
+	quitting bool
 
 	emitFn func(eventName string, optionalData ...interface{})
 }
@@ -54,10 +64,93 @@ func NewApp() *App {
 	}
 }
 
+func (a *App) getCtx() context.Context {
+	a.ctxMu.RLock()
+	defer a.ctxMu.RUnlock()
+	return a.ctx
+}
+
+// ShowWindow restores, shows, and brings the application window to the front.
+func (a *App) ShowWindow() {
+	a.ctxMu.Lock()
+	ctx := a.ctx
+	if ctx == nil {
+		a.pendingShow = true
+		a.ctxMu.Unlock()
+		return
+	}
+	a.ctxMu.Unlock()
+
+	wailsruntime.WindowUnminimise(ctx)
+	wailsruntime.WindowShow(ctx)
+	wailsruntime.WindowSetAlwaysOnTop(ctx, true)
+	wailsruntime.WindowSetAlwaysOnTop(ctx, false)
+}
+
+func (a *App) initTray(icoBytes, pngBytes []byte) bool {
+	a.trayMgr = tray.New(tray.Callbacks{
+		OnShowWindow: a.ShowWindow,
+		OnToggleProxy: func() {
+			running := a.proxyServer.IsRunning()
+			state, _ := a.ToggleProxy(!running, 0)
+			a.emitEvent("proxy:status", state)
+		},
+		OnQuit: func() {
+			a.quitMu.Lock()
+			a.quitting = true
+			a.quitMu.Unlock()
+			if a.trayMgr != nil {
+				a.trayMgr.Stop()
+			}
+			if ctx := a.getCtx(); ctx != nil {
+				wailsruntime.Quit(ctx)
+			}
+		},
+	}, icoBytes, pngBytes)
+	return a.trayMgr.Start()
+}
+
+func (a *App) trayAvailable() bool {
+	return a.trayMgr != nil && a.trayMgr.IsAvailable()
+}
+
+func (a *App) syncTrayProxyStatus() {
+	if a.trayMgr != nil {
+		a.trayMgr.UpdateProxyStatus(a.proxyServer.IsRunning(), a.proxyServer.GetAddr())
+	}
+}
+
 // startup is called when the app starts.
 func (a *App) startup(ctx context.Context) {
+	a.ctxMu.Lock()
 	a.ctx = ctx
+	show := a.pendingShow
+	a.pendingShow = false
+	a.ctxMu.Unlock()
 	a.providersMgr.StartAutoRefresh(ctx, providers.DefaultRefreshInterval)
+	a.syncTrayProxyStatus()
+	if show {
+		go a.ShowWindow()
+	}
+}
+
+func (a *App) beforeClose(ctx context.Context) bool {
+	a.quitMu.Lock()
+	quitting := a.quitting
+	a.quitMu.Unlock()
+
+	if quitting || !a.trayAvailable() {
+		return false
+	}
+	wailsruntime.WindowHide(ctx)
+	return true
+}
+
+func (a *App) shutdown(ctx context.Context) {
+	if a.trayMgr != nil {
+		a.trayMgr.Stop()
+	}
+	_ = a.proxyServer.Stop()
 }
 
 func (a *App) emitEvent(eventName string, optionalData ...interface{}) {
@@ -65,8 +158,8 @@ func (a *App) emitEvent(eventName string, optionalData ...interface{}) {
 		a.emitFn(eventName, optionalData...)
 		return
 	}
-	if a.ctx != nil {
-		wailsruntime.EventsEmit(a.ctx, eventName, optionalData...)
+	if ctx := a.getCtx(); ctx != nil {
+		wailsruntime.EventsEmit(ctx, eventName, optionalData...)
 	}
 }
 
@@ -164,7 +257,7 @@ func (a *App) startProbeCtx() (context.Context, func()) {
 	if a.probeCancel != nil {
 		a.probeCancel()
 	}
-	baseCtx := a.ctx
+	baseCtx := a.getCtx()
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
@@ -514,8 +607,8 @@ func (a *App) VerifyActive() domain.RouteState {
 	// Persist fresh latencies in hosts metadata comments
 	_ = a.hostsMgr.ApplyServiceRoutes(routes)
 
-	if a.ctx != nil {
-		wailsruntime.EventsEmit(a.ctx, "probe:done", map[string]interface{}{
+	if ctx := a.getCtx(); ctx != nil {
+		wailsruntime.EventsEmit(ctx, "probe:done", map[string]interface{}{
 			"results": results,
 		})
 	}
@@ -580,8 +673,8 @@ func (a *App) DiagnoseRoutes() []RouteDiagnostic {
 
 	wg.Wait()
 
-	if a.ctx != nil {
-		wailsruntime.EventsEmit(a.ctx, "diagnostics:done", results)
+	if ctx := a.getCtx(); ctx != nil {
+		wailsruntime.EventsEmit(ctx, "diagnostics:done", results)
 	}
 	return results
 }
@@ -720,7 +813,42 @@ func (a *App) SetUpstreamProxy(proxyURL string) (domain.RouteState, error) {
 	if err := a.proxyServer.SetUpstreamProxy(proxyURL); err != nil {
 		return a.GetStatus(), fmt.Errorf("некорректный URL внешнего прокси: %w", err)
 	}
+	a.proxyServer.SetStrictProxyOnly(a.proxyServer.GetUpstreamProxy() != "")
 	return a.GetStatus(), nil
+}
+
+// NormalizeProxyURL normalizes shorthand proxy strings (e.g. ip:port:user:pass) into a full proxy URL.
+func (a *App) NormalizeProxyURL(raw, defaultScheme string) (string, error) {
+	return proxy.NormalizeUpstreamProxyInput(raw, defaultScheme)
+}
+
+// TestUpstreamProxy validates a user-supplied HTTP/HTTPS/SOCKS5 proxy against the requested AI targets.
+func (a *App) TestUpstreamProxy(proxyURL string, targets []domain.ServiceTarget) ([]domain.ProbeResult, error) {
+	normalized, err := proxy.NormalizeUpstreamProxyInput(proxyURL, "socks5h")
+	if err != nil {
+		return nil, fmt.Errorf("некорректный URL прокси: %w", err)
+	}
+	if normalized == "" {
+		return nil, fmt.Errorf("укажите адрес прокси для проверки")
+	}
+
+	proxyLabel := normalized
+	if u, err := proxy.ValidateUpstreamProxyURL(normalized); err == nil && u != nil {
+		proxyLabel = u.Redacted()
+	}
+
+	ctx, cleanup := a.startProbeCtx()
+	defer cleanup()
+
+	results := a.prober.ProbeProxyTargetsCtx(
+		ctx,
+		func(dctx context.Context, addr string) (net.Conn, error) {
+			return proxy.DialViaUpstream(dctx, normalized, addr)
+		},
+		proxyLabel,
+		targets,
+	)
+	return results, nil
 }
 
 // ToggleProxy enables or disables embedded local HTTP CONNECT proxy.
@@ -732,8 +860,10 @@ func (a *App) ToggleProxy(enable bool, port int) (domain.RouteState, error) {
 
 	if !enable {
 		if err := a.proxyServer.Stop(); err != nil {
+			a.syncTrayProxyStatus()
 			return a.GetStatus(), fmt.Errorf("ошибка остановки прокси: %w", err)
 		}
+		a.syncTrayProxyStatus()
 		return a.GetStatus(), nil
 	}
 
@@ -741,9 +871,11 @@ func (a *App) ToggleProxy(enable bool, port int) (domain.RouteState, error) {
 	a.proxyServer.UpdateRoutes(routes)
 
 	if err := a.proxyServer.Start(addr); err != nil {
+		a.syncTrayProxyStatus()
 		return a.GetStatus(), fmt.Errorf("ошибка запуска прокси на %s: %w", addr, err)
 	}
 
+	a.syncTrayProxyStatus()
 	return a.GetStatus(), nil
 }
 
@@ -851,4 +983,60 @@ func (a *App) probeOnDemandCtx(ctx context.Context, target domain.ServiceTarget,
 	}
 
 	return bestIP, provName, resolvedProvID, minLat
+}
+
+// CheckConflicts inspects the system environment for active VPN tunnels, foreign proxies,
+// conflicting hosts entries, and local proxy port contention.
+func (a *App) CheckConflicts() diagnostics.ConflictReport {
+	proxyAddr := a.proxyServer.GetAddr()
+	if proxyAddr == "" {
+		proxyAddr = "127.0.0.1:2080"
+	}
+	return diagnostics.Check(diagnostics.Options{
+		HostsPath:    a.hostsMgr.GetHostsPath(),
+		ProxyAddr:    proxyAddr,
+		ProxyRunning: a.proxyServer.IsRunning(),
+		Domains:      domain.GetAllDomains(),
+	})
+}
+
+func (a *App) appsEnv() apps.EnvSnapshot {
+	addr := a.proxyServer.GetAddr()
+	if addr == "" {
+		addr = "127.0.0.1:2080"
+	}
+	return apps.CurrentEnv(addr)
+}
+
+// ListAIApps discovers supported AI clients (Antigravity, Cursor, Codex CLI, Claude) and their proxy/kill-switch state.
+func (a *App) ListAIApps() []apps.AppStatus {
+	return apps.Discover(a.appsEnv())
+}
+
+// ConfigureAIAppProxy enables or disables local AIRoute proxy routing for a supported AI app.
+func (a *App) ConfigureAIAppProxy(id apps.AppID, enable bool) ([]apps.AppStatus, error) {
+	env := a.appsEnv()
+	if err := apps.ConfigureProxy(env, id, enable); err != nil {
+		return apps.Discover(env), err
+	}
+	return apps.Discover(env), nil
+}
+
+// ToggleAppKillSwitch enables or disables outbound firewall protection for an AI app so it cannot leak direct traffic.
+func (a *App) ToggleAppKillSwitch(id apps.AppID, enable bool) ([]apps.AppStatus, error) {
+	env := a.appsEnv()
+	if err := apps.ToggleKillSwitch(env, id, enable); err != nil {
+		return apps.Discover(env), err
+	}
+	return apps.Discover(env), nil
+}
+
+// GetAutostart reports whether AIRoute is configured to start automatically at user login.
+func (a *App) GetAutostart() (bool, error) {
+	return autostart.IsEnabled()
+}
+
+// SetAutostart enables or disables automatic launch at user login (--minimized).
+func (a *App) SetAutostart(enabled bool) error {
+	return autostart.SetEnabled(enabled)
 }
