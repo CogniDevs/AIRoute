@@ -18,12 +18,24 @@ export function CancelProbe() {
   return window['go']['main']['App']['CancelProbe']();
 }
 
+export function CheckConflicts() {
+  return window['go']['main']['App']['CheckConflicts']();
+}
+
 export function ClearRoutes() {
   return window['go']['main']['App']['ClearRoutes']();
 }
 
+export function ConfigureAIAppProxy(arg1, arg2) {
+  return window['go']['main']['App']['ConfigureAIAppProxy'](arg1, arg2);
+}
+
 export function DiagnoseRoutes() {
   return window['go']['main']['App']['DiagnoseRoutes']();
+}
+
+export function GetAutostart() {
+  return window['go']['main']['App']['GetAutostart']();
 }
 
 export function GetHostsPath() {
@@ -38,12 +50,24 @@ export function GetStatus() {
   return window['go']['main']['App']['GetStatus']();
 }
 
+export function ListAIApps() {
+  return window['go']['main']['App']['ListAIApps']();
+}
+
+export function NormalizeProxyURL(arg1, arg2) {
+  return window['go']['main']['App']['NormalizeProxyURL'](arg1, arg2);
+}
+
 export function RemoveCustomProvider(arg1) {
   return window['go']['main']['App']['RemoveCustomProvider'](arg1);
 }
 
 export function ResetDefaultProviders() {
   return window['go']['main']['App']['ResetDefaultProviders']();
+}
+
+export function SetAutostart(arg1) {
+  return window['go']['main']['App']['SetAutostart'](arg1);
 }
 
 export function SetUpstreamProxy(arg1) {
@@ -60,6 +84,14 @@ export function TestProviders(arg1) {
 
 export function TestProvidersList(arg1) {
   return window['go']['main']['App']['TestProvidersList'](arg1);
+}
+
+export function TestUpstreamProxy(arg1, arg2) {
+  return window['go']['main']['App']['TestUpstreamProxy'](arg1, arg2);
+}
+
+export function ToggleAppKillSwitch(arg1, arg2) {
+  return window['go']['main']['App']['ToggleAppKillSwitch'](arg1, arg2);
 }
 
 export function ToggleProvider(arg1, arg2) {

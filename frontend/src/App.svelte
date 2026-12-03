@@ -10,17 +10,24 @@
     ClearRoutes,
     ToggleProxy,
     SetUpstreamProxy,
+    TestUpstreamProxy,
+    CheckConflicts,
+    ListAIApps,
+    ConfigureAIAppProxy,
+    ToggleAppKillSwitch,
     AddCustomProvider,
     UpdateProvider,
     ToggleProvider,
     RemoveCustomProvider,
     ResetDefaultProviders,
-    SyncCatalog
+    SyncCatalog,
+    GetAutostart,
+    SetAutostart
   } from '../wailsjs/go/main/App.js';
   import { EventsOn, EventsOff } from '../wailsjs/runtime/runtime.js';
-  import { domain } from '../wailsjs/go/models';
+  import { apps, diagnostics, domain } from '../wailsjs/go/models';
 
-  type Tab = 'routes' | 'servers' | 'settings';
+  type Tab = 'routes' | 'proxy' | 'servers' | 'settings';
   let activeTab: Tab = 'routes';
 
   const STORAGE_TARGET_ENABLED = 'airoute_target_enabled';
@@ -63,7 +70,16 @@
   });
 
   let upstreamProxyInput = '';
+  let localProxyPort: number = 2080;
+  let showProxyFormatHelp = false;
+  let proxyCardEl: HTMLElement | null = null;
   let isSavingUpstream = false;
+  let isTestingProxy = false;
+  let proxyProbeResults: domain.ProbeResult[] = [];
+  let conflicts: diagnostics.ConflictReport | null = null;
+  let isCheckingConflicts = false;
+  let aiApps: apps.AppStatus[] = [];
+  let busyAppId: string = '';
 
   let providers: domain.Provider[] = [];
   let probeResults: domain.ProbeResult[] = [];
@@ -80,6 +96,8 @@
   let isCancelling: boolean = false;
   let isTogglingProxy: boolean = false;
   let isSyncingCatalog: boolean = false;
+  let autostartEnabled: boolean = false;
+  let isTogglingAutostart: boolean = false;
   let errorMessage: string = '';
   let successNotice: string = '';
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -387,7 +405,19 @@
   })();
 
   onMount(async () => {
-    await Promise.all([refreshState(), loadProviders()]);
+    await Promise.all([refreshState(), loadProviders(), refreshConflicts(), refreshAIApps()]);
+
+    EventsOn('proxy:status', (st: domain.RouteState) => {
+      if (st) {
+        status = st;
+      }
+    });
+
+    try {
+      autostartEnabled = await GetAutostart();
+    } catch {
+      autostartEnabled = false;
+    }
 
     EventsOn('probe:start', (ids: string[]) => {
       const list = Array.isArray(ids) ? ids : [];
@@ -452,12 +482,20 @@
     EventsOff('probe:provider');
     EventsOff('probe:cancelled');
     EventsOff('probe:done');
+    EventsOff('proxy:status');
   });
 
   async function refreshState() {
     try {
       status = await GetStatus();
       upstreamProxyInput = status.upstream_proxy || '';
+      if (status.proxy_addr) {
+        const m = status.proxy_addr.match(/:(\d+)$/);
+        if (m) {
+          const p = Number(m[1]);
+          if (p >= 1 && p <= 65535) localProxyPort = p;
+        }
+      }
       syncTargetProvidersFromStatus(status);
     } catch (err: any) {
       errorMessage = String(err);
@@ -469,6 +507,22 @@
       providers = await GetProviders();
     } catch (err: any) {
       errorMessage = String(err);
+    }
+  }
+
+  async function handleToggleAutostart() {
+    if (isTogglingAutostart) return;
+    isTogglingAutostart = true;
+    errorMessage = '';
+    const next = !autostartEnabled;
+    try {
+      await SetAutostart(next);
+      autostartEnabled = next;
+      showNotice(next ? 'Автозапуск включён (свёрнуто в трей)' : 'Автозапуск отключён', 3000);
+    } catch (err: any) {
+      errorMessage = String(err);
+    } finally {
+      isTogglingAutostart = false;
     }
   }
 
@@ -624,11 +678,16 @@
   }
 
   async function handleToggleProxy() {
+    const port = Number(localProxyPort);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      errorMessage = 'Укажите корректный порт локального шлюза (1–65535)';
+      return;
+    }
     isTogglingProxy = true;
     errorMessage = '';
     try {
       const next = !status.proxy_running;
-      status = await ToggleProxy(next, 2080);
+      status = await ToggleProxy(next, port);
     } catch (err: any) {
       errorMessage = String(err);
     } finally {
@@ -655,8 +714,87 @@
   }
 
   function copyProxyEnv() {
-    navigator.clipboard.writeText('http://127.0.0.1:2080');
-    showNotice('Адрес прокси http://127.0.0.1:2080 скопирован в буфер', 3000);
+    const addr = status.proxy_addr || `127.0.0.1:${localProxyPort || 2080}`;
+    navigator.clipboard.writeText(`http://${addr}`);
+    showNotice(`Адрес прокси http://${addr} скопирован в буфер`, 3000);
+  }
+
+  function handleWindowClick(e: MouseEvent) {
+    if (!showProxyFormatHelp) return;
+    const target = e.target as Node | null;
+    if (proxyCardEl && target && !proxyCardEl.contains(target)) {
+      showProxyFormatHelp = false;
+    }
+  }
+
+  async function refreshConflicts() {
+    isCheckingConflicts = true;
+    try {
+      conflicts = await CheckConflicts();
+    } catch (err: any) {
+      errorMessage = String(err);
+    } finally {
+      isCheckingConflicts = false;
+    }
+  }
+
+  async function refreshAIApps() {
+    try {
+      aiApps = await ListAIApps();
+    } catch (err: any) {
+      errorMessage = String(err);
+    }
+  }
+
+  async function handleTestUpstreamProxy() {
+    isTestingProxy = true;
+    errorMessage = '';
+    try {
+      const target = upstreamProxyInput.trim() || status.upstream_proxy || '';
+      const enabled = getEnabledTargets();
+      proxyProbeResults = await TestUpstreamProxy(target, enabled);
+      showNotice('Проверка прокси по AI-сервисам завершена', 3000);
+    } catch (err: any) {
+      errorMessage = String(err);
+    } finally {
+      isTestingProxy = false;
+    }
+  }
+
+  async function handleToggleAppProxy(appItem: apps.AppStatus) {
+    busyAppId = appItem.id;
+    errorMessage = '';
+    try {
+      aiApps = await ConfigureAIAppProxy(appItem.id, !appItem.proxyEnabled);
+      showNotice(
+        !appItem.proxyEnabled
+          ? `${appItem.name}: прокси AIRoute включён`
+          : `${appItem.name}: прокси AIRoute отключён`,
+        3000
+      );
+    } catch (err: any) {
+      errorMessage = String(err);
+    } finally {
+      busyAppId = '';
+    }
+  }
+
+  async function handleToggleAppKillSwitch(appItem: apps.AppStatus) {
+    busyAppId = appItem.id;
+    errorMessage = '';
+    try {
+      aiApps = await ToggleAppKillSwitch(appItem.id, !appItem.killSwitchActive);
+      showNotice(
+        !appItem.killSwitchActive
+          ? `${appItem.name}: kill-switch включён`
+          : `${appItem.name}: kill-switch отключён`,
+        3000
+      );
+    } catch (err: any) {
+      errorMessage = String(err);
+    } finally {
+      busyAppId = '';
+    }
   }
 
   // Provider Editing
@@ -786,6 +924,8 @@
   }
 </script>
 
+<svelte:window on:click={handleWindowClick} />
+
 <div class="app-layout">
   <!-- Minimalist Header -->
   <header class="navbar">
@@ -794,7 +934,17 @@
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
           <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
         </svg>
-        <span>Маршруты</span>
+        <span>Smart Hosts</span>
+      </button>
+
+      <button class="nav-item" class:active={activeTab === 'proxy'} on:click={() => activeTab = 'proxy'}>
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+        </svg>
+        <span>Прокси-щит</span>
+        {#if conflicts?.hasConflicts}
+          <span class="count-pill warn-pill">{conflicts.items.length}</span>
+        {/if}
       </button>
 
       <button class="nav-item" class:active={activeTab === 'servers'} on:click={() => activeTab = 'servers'}>
@@ -930,6 +1080,17 @@
           {/if}
         </div>
 
+        <div class="hosts-hint-banner">
+          <div class="hosts-hint-text">
+            <strong>Smart Hosts</strong> меняет только системный файл <code>hosts</code> без фонового процесса.
+            Если включён туннельный VPN, он перекроет <code>hosts</code> — используйте вкладку
+            <button class="link-inline" on:click={() => activeTab = 'proxy'}>Прокси-щит</button>.
+          </div>
+          {#if conflicts?.vpnActive}
+            <span class="badge badge-warn">Активен VPN-туннель</span>
+          {/if}
+        </div>
+
         <!-- Filter toggle for selectors -->
         <div class="routes-filter-row">
           <label class="toggle-label">
@@ -1021,61 +1182,237 @@
             </div>
           {/each}
         </div>
+      </div>
 
-        <!-- Alternative: Local HTTP Proxy Mode Box -->
-        <div class="proxy-banner">
-          <div class="proxy-info">
-            <div class="proxy-header">
-              <span class="proxy-title">Режим локального прокси</span>
-              <span class="tag-noroot">Без прав root / UAC</span>
+    <!-- 2. PROXY SHIELD & AI AGENTS TAB -->
+    {:else if activeTab === 'proxy'}
+      <div class="proxy-view">
+        <!-- Upstream Proxy + Local Gateway -->
+        <div class="proxy-card-shell" bind:this={proxyCardEl}>
+          <div class="proxy-banner">
+            <div class="proxy-info">
+              <div class="proxy-header">
+                <span class="proxy-title">Внешний прокси</span>
+                <span
+                  class="tag-noroot has-tip"
+                  title="При сбое или отсутствии внешнего прокси локальный шлюз возвращает ошибку (502) и никогда не пускает трафик напрямую с вашим реальным IP."
+                >Fail-Closed</span>
+                <span class="muted-inline">
+                  {status.proxy_running ? `Шлюз активен: ${status.proxy_addr}` : 'Локальный шлюз выключен'}
+                </span>
+              </div>
+
+              <div class="proxy-upstream">
+                <div class="proxy-input-wrap">
+                  <input
+                    type="text"
+                    class="proxy-upstream-input"
+                    bind:value={upstreamProxyInput}
+                    placeholder="Введите адрес прокси"
+                    aria-label="Внешний upstream-прокси"
+                  />
+                  <button
+                    type="button"
+                    class="btn-help-icon"
+                    class:active={showProxyFormatHelp}
+                    title="Поддерживаемые форматы прокси"
+                    aria-label="Поддерживаемые форматы прокси"
+                    on:click|stopPropagation={() => showProxyFormatHelp = !showProxyFormatHelp}
+                  >?</button>
+                </div>
+
+                <label class="port-field" title="Локальный порт шлюза AIRoute на 127.0.0.1">
+                  <span>Порт</span>
+                  <input
+                    type="number"
+                    min="1"
+                    max="65535"
+                    class="port-input"
+                    bind:value={localProxyPort}
+                    disabled={status.proxy_running}
+                    aria-label="Порт локального шлюза"
+                  />
+                </label>
+
+                <button
+                  class="btn-upstream-save"
+                  disabled={isSavingUpstream}
+                  on:click={handleSaveUpstreamProxy}
+                >
+                  {isSavingUpstream ? 'Сохранение...' : 'Применить'}
+                </button>
+                <button
+                  class="btn-upstream-test"
+                  disabled={isTestingProxy}
+                  on:click={handleTestUpstreamProxy}
+                  title="Проверить доступность и задержку каждого AI-сервиса через указанный прокси"
+                >
+                  {isTestingProxy ? 'Проверка...' : 'Проверить'}
+                </button>
+              </div>
             </div>
-            <p class="proxy-desc">
-              Запускает локальный HTTP CONNECT прокси на <code>127.0.0.1:2080</code>. Маршрутизирует запросы нейросетей через чистые шлюзы без изменения файла hosts.
-            </p>
-            <div class="proxy-upstream">
-              <input
-                type="text"
-                class="proxy-upstream-input"
-                bind:value={upstreamProxyInput}
-                placeholder="Внешний upstream-прокси (socks5://user:pass@host:1080 или http://...)"
-                aria-label="Внешний upstream-прокси"
-              />
+
+            <div class="proxy-actions">
               <button
-                class="btn-upstream-save"
-                disabled={isSavingUpstream}
-                on:click={handleSaveUpstreamProxy}
+                class="btn-vpn-power"
+                class:active={status.proxy_running}
+                disabled={isTogglingProxy}
+                on:click={handleToggleProxy}
+                title={status.proxy_running ? 'Остановить локальный шлюз' : 'Запустить локальный шлюз'}
+                aria-label={status.proxy_running ? 'Остановить локальный шлюз' : 'Запустить локальный шлюз'}
               >
-                {isSavingUpstream ? 'Сохранение...' : 'Применить'}
+                {#if isTogglingProxy}
+                  <span class="mini-spinner"></span>
+                {:else}
+                  <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path>
+                    <line x1="12" y1="2" x2="12" y2="12"></line>
+                  </svg>
+                {/if}
               </button>
+
+              {#if status.proxy_running}
+                <button class="btn-copy btn-copy-compact" on:click={copyProxyEnv} title="Скопировать адрес локального шлюза">
+                  <span>{status.proxy_addr || `127.0.0.1:${localProxyPort}`}</span>
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                  </svg>
+                </button>
+              {/if}
             </div>
           </div>
 
-          <div class="proxy-actions">
-            {#if status.proxy_running}
-              <button class="btn-copy" on:click={copyProxyEnv} title="Скопировать адрес">
-                <span>127.0.0.1:2080</span>
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
-                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-                </svg>
-              </button>
-            {/if}
+          {#if showProxyFormatHelp}
+            <div class="proxy-format-popover" role="region" aria-label="Форматы ввода прокси">
+              <div class="popover-head">
+                <strong>Поддерживаемые форматы прокси (текст можно выделить и скопировать)</strong>
+                <button type="button" class="icon-close" on:click={() => showProxyFormatHelp = false} aria-label="Закрыть подсказку">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+                    <line x1="18" y1="6" x2="6" y2="18"></line>
+                    <line x1="6" y1="6" x2="18" y2="18"></line>
+                  </svg>
+                </button>
+              </div>
+              <div class="popover-grid">
+                <div><span class="fmt-label">SOCKS5H (DNS через прокси, рекомендуется):</span> <code>socks5h://user:pass@host:1080</code></div>
+                <div><span class="fmt-label">SOCKS5 / HTTP / HTTPS:</span> <code>socks5://user:pass@host:1080</code>, <code>http://user:pass@host:8080</code>, <code>https://host:443</code></div>
+                <div><span class="fmt-label">Короткий формат:</span> <code>ip:port:user:pass</code> или <code>user:pass@ip:port</code></div>
+                <div><span class="fmt-label">Режим Fail-Closed:</span> при обрыве внешнего прокси трафик блокируется (502) и не уходит напрямую с реальным IP.</div>
+              </div>
+            </div>
+          {/if}
+        </div>
 
-            <button
-              class="btn-toggle-proxy"
-              class:active={status.proxy_running}
-              disabled={isTogglingProxy}
-              on:click={handleToggleProxy}
-            >
-              {#if isTogglingProxy}
-                <span class="mini-spinner"></span>
-              {:else if status.proxy_running}
-                <span>Остановить прокси</span>
-              {:else}
-                <span>Запустить прокси</span>
-              {/if}
+        <div class="vpn-note-bar">
+          <p>
+            Если на ПК включён системный VPN на весь трафик, добавьте <code>AIRoute</code> (или IP вашего внешнего прокси) в исключения (Split Tunneling) VPN-клиента, чтобы избежать двойного туннеля.
+          </p>
+        </div>
+
+        {#if proxyProbeResults.length > 0}
+          <div class="section-card">
+            <div class="section-header-row">
+              <h3>Проверка прокси по AI-сервисам</h3>
+              <span class="muted-text">{proxyProbeResults[0].provider_name}</span>
+            </div>
+            <div class="proxy-probe-grid">
+              {#each proxyProbeResults as res}
+                <div class="probe-chip" class:ok={res.is_clean} class:fail={!res.is_clean}>
+                  <div class="probe-chip-top">
+                    <strong>{res.target}</strong>
+                    <span>{res.is_clean ? `${res.latency_ms} мс` : 'Ошибка'}</span>
+                  </div>
+                  <div class="probe-chip-reason">{res.reason}</div>
+                </div>
+              {/each}
+            </div>
+          </div>
+        {/if}
+
+        <!-- AI Agents Integration -->
+        <div class="section-card">
+          <div class="section-header-row">
+            <div>
+              <h3>AI-агенты и IDE</h3>
+              <p class="muted-text">Направляет трафик выбранных клиентов через локальный шлюз <code>127.0.0.1:2080</code> без глобального системного прокси.</p>
+            </div>
+            <button class="btn-secondary btn-sm" on:click={refreshAIApps}>Обновить</button>
+          </div>
+
+          <div class="apps-list">
+            {#each aiApps as appItem}
+              <div class="app-row">
+                <div class="app-meta">
+                  <div class="app-title-line">
+                    <strong>{appItem.name}</strong>
+                    {#if appItem.installed}
+                      <span class="badge badge-ok">Установлен</span>
+                    {:else}
+                      <span class="badge badge-muted">Не найден</span>
+                    {/if}
+                    <span class="muted-text">{appItem.method}</span>
+                  </div>
+                  {#if appItem.installPath}
+                    <div class="app-path">{appItem.installPath}</div>
+                  {/if}
+                  {#if appItem.note}
+                    <div class="muted-text">{appItem.note}</div>
+                  {/if}
+                </div>
+
+                <div class="app-controls">
+                  {#if appItem.id !== 'claude-desktop'}
+                    <button
+                      class="btn-sm"
+                      class:btn-primary={!appItem.proxyEnabled}
+                      class:btn-secondary={appItem.proxyEnabled}
+                      disabled={!appItem.installed || busyAppId === appItem.id}
+                      on:click={() => handleToggleAppProxy(appItem)}
+                    >
+                      {appItem.proxyEnabled ? 'Отключить прокси' : 'Подключить прокси'}
+                    </button>
+                  {/if}
+                  <button
+                    class="btn-sm"
+                    class:btn-danger={appItem.killSwitchActive}
+                    class:btn-secondary={!appItem.killSwitchActive}
+                    disabled={!appItem.installed || busyAppId === appItem.id}
+                    title="Блокирует в брандмауэре Windows прямой выход приложения в сеть (IPv4 и IPv6), разрешая только локальный шлюз AIRoute."
+                    on:click={() => handleToggleAppKillSwitch(appItem)}
+                  >
+                    {appItem.killSwitchActive ? 'Kill-Switch: ВКЛ' : 'Kill-Switch'}
+                  </button>
+                </div>
+              </div>
+            {/each}
+          </div>
+        </div>
+
+        <!-- Conflict Diagnostics -->
+        <div class="section-card">
+          <div class="section-header-row">
+            <div>
+              <h3>Диагностика конфликтов</h3>
+              <p class="muted-text">Проверка активных VPN-туннелей, сторонних переменных прокси и посторонних записей в hosts.</p>
+            </div>
+            <button class="btn-secondary btn-sm" disabled={isCheckingConflicts} on:click={refreshConflicts}>
+              {isCheckingConflicts ? 'Проверка...' : 'Проверить'}
             </button>
           </div>
+
+          {#if !conflicts || !conflicts.hasConflicts}
+            <div class="diag-ok">Конфликтов окружения не обнаружено.</div>
+          {:else}
+            <div class="diag-list">
+              {#each conflicts.items as item}
+                <div class="diag-item">
+                  <strong>{item.title}</strong>
+                  <p>{item.detail}</p>
+                </div>
+              {/each}
+            </div>
+          {/if}
         </div>
       </div>
 
@@ -1329,6 +1666,23 @@
         </div>
 
         <div class="settings-form">
+          <!-- Autostart & Tray Section -->
+          <div class="setting-card setting-row-card">
+            <div class="setting-desc" style="margin-bottom: 0;">
+              <span class="setting-title">Автозапуск с системой</span>
+              <span class="setting-sub">Запускать AIRoute при входе в систему в свёрнутом виде (<code>--minimized</code>)</span>
+            </div>
+            <label class="custom-checkbox" title={autostartEnabled ? 'Отключить автозапуск' : 'Включить автозапуск'}>
+              <input
+                type="checkbox"
+                checked={autostartEnabled}
+                disabled={isTogglingAutostart}
+                on:change={handleToggleAutostart}
+              />
+              <span class="checkmark"></span>
+            </label>
+          </div>
+
           <!-- Add Custom Server Section -->
           <div class="setting-card form-box">
             <div class="setting-desc">
@@ -1654,6 +2008,7 @@
   .btn-action.danger:hover { background-color: rgba(239, 68, 68, 0.2); }
 
   .routes-filter-row {
+    margin-top: 12px;
     margin-bottom: 12px;
     display: flex;
     align-items: center;
@@ -1871,7 +2226,12 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
-    gap: 20px;
+    gap: 16px;
+  }
+
+  .proxy-info {
+    flex: 1;
+    min-width: 0;
   }
 
   .proxy-header {
@@ -1913,13 +2273,14 @@
   .proxy-upstream {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 8px;
     margin-top: 10px;
   }
 
   .proxy-upstream-input {
     flex: 1;
-    min-width: 240px;
+    min-width: 0;
     background-color: var(--bg-card);
     border: 1px solid var(--border);
     border-radius: 6px;
@@ -1957,6 +2318,7 @@
     display: flex;
     align-items: center;
     gap: 10px;
+    flex-shrink: 0;
   }
 
   .btn-copy {
@@ -2360,6 +2722,13 @@
     padding: 16px 20px;
   }
 
+  .setting-row-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+  }
+
   .setting-desc {
     display: flex;
     flex-direction: column;
@@ -2413,13 +2782,20 @@
     padding-top: 18px;
   }
 
-  @media (max-width: 680px) {
+  @media (max-width: 760px) {
     .add-grid {
       grid-template-columns: 1fr;
     }
     .status-hero {
       flex-direction: column;
       align-items: flex-start;
+    }
+    .proxy-banner {
+      flex-wrap: wrap;
+    }
+    .proxy-actions {
+      width: 100%;
+      justify-content: center;
     }
     .service-card {
       flex-direction: column;
@@ -2430,12 +2806,399 @@
       max-width: none;
       width: 100%;
     }
-    .provider-row {
-      flex-wrap: wrap;
-    }
-    .provider-meta {
-      width: 100%;
-      justify-content: flex-end;
-    }
+  }
+
+  .warn-pill {
+    background: rgba(245, 158, 11, 0.22);
+    color: #fbbf24;
+  }
+
+  .hosts-hint-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    border-radius: 10px;
+    background: rgba(59, 130, 246, 0.08);
+    border: 1px solid rgba(59, 130, 246, 0.22);
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    line-height: 1.5;
+  }
+
+  .vpn-note-bar {
+    padding: 10px 14px;
+    border-radius: 10px;
+    background: rgba(59, 130, 246, 0.08);
+    border: 1px solid rgba(59, 130, 246, 0.22);
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    line-height: 1.5;
+  }
+
+  .vpn-note-bar p {
+    margin: 0;
+  }
+
+  .proxy-card-shell {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .proxy-card-shell .proxy-banner {
+    margin: 0;
+  }
+
+  .has-tip {
+    cursor: help;
+  }
+
+  .muted-inline {
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .proxy-input-wrap {
+    position: relative;
+    flex: 1;
+    display: flex;
+    align-items: center;
+    min-width: 180px;
+  }
+
+  .proxy-input-wrap .proxy-upstream-input {
+    width: 100%;
+    padding-right: 32px;
+  }
+
+  .btn-help-icon {
+    position: absolute;
+    right: 6px;
+    width: 22px;
+    height: 22px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    line-height: 1;
+  }
+
+  .btn-help-icon:hover,
+  .btn-help-icon.active {
+    background: rgba(59, 130, 246, 0.22);
+    border-color: rgba(59, 130, 246, 0.55);
+    color: #93c5fd;
+  }
+
+  .port-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 8px;
+    height: 34px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.03);
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .port-input {
+    width: 56px;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 12.5px;
+    font-family: inherit;
+    outline: none;
+    -moz-appearance: textfield;
+  }
+
+  .port-input::-webkit-inner-spin-button,
+  .port-input::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+
+  .port-input:disabled {
+    opacity: 0.6;
+  }
+
+  .btn-vpn-power {
+    width: 52px;
+    height: 52px;
+    border-radius: 999px;
+    border: 2px solid var(--border);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-secondary);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: all 0.18s ease;
+  }
+
+  .btn-vpn-power:hover:not(:disabled) {
+    border-color: #60a5fa;
+    color: #93c5fd;
+    background: rgba(59, 130, 246, 0.12);
+  }
+
+  .btn-vpn-power.active {
+    border-color: #10b981;
+    color: #34d399;
+    background: rgba(16, 185, 129, 0.16);
+    box-shadow: 0 0 14px rgba(16, 185, 129, 0.25);
+  }
+
+  .btn-vpn-power:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+
+  .btn-copy-compact {
+    font-size: 11px;
+    padding: 4px 8px;
+  }
+
+  .proxy-format-popover {
+    background: var(--bg-card);
+    border: 1px solid rgba(59, 130, 246, 0.35);
+    border-radius: 10px;
+    padding: 12px 14px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  .popover-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 8px;
+    color: var(--text-primary);
+  }
+
+  .popover-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    line-height: 1.5;
+  }
+
+  .fmt-label {
+    color: var(--text-muted);
+  }
+
+  .link-inline {
+    background: none;
+    border: none;
+    padding: 0;
+    color: #60a5fa;
+    cursor: pointer;
+    font: inherit;
+    text-decoration: underline;
+  }
+
+  .proxy-view {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .btn-upstream-test {
+    padding: 8px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: rgba(16, 185, 129, 0.14);
+    color: #34d399;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .btn-upstream-test:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+
+  .section-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .section-header-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .section-header-row h3 {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+  }
+
+  .muted-text {
+    margin: 2px 0 0;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .proxy-probe-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+    gap: 10px;
+  }
+
+  .probe-chip {
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.02);
+    font-size: 12px;
+  }
+
+  .probe-chip.ok {
+    border-color: rgba(16, 185, 129, 0.35);
+  }
+
+  .probe-chip.fail {
+    border-color: rgba(239, 68, 68, 0.35);
+  }
+
+  .probe-chip-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 4px;
+    text-transform: capitalize;
+  }
+
+  .probe-chip-reason {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .apps-list,
+  .diag-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .app-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.02);
+  }
+
+  .app-title-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .app-path {
+    font-size: 11px;
+    color: var(--text-muted);
+    word-break: break-all;
+    margin-top: 2px;
+  }
+
+  .app-controls {
+    display: flex;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .badge {
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-weight: 600;
+  }
+
+  .badge-ok {
+    background: rgba(16, 185, 129, 0.16);
+    color: #34d399;
+  }
+
+  .badge-muted {
+    background: rgba(148, 163, 184, 0.15);
+    color: var(--text-muted);
+  }
+
+  .badge-warn {
+    background: rgba(245, 158, 11, 0.18);
+    color: #fbbf24;
+  }
+
+  .btn-sm {
+    padding: 6px 10px;
+    font-size: 12px;
+    border-radius: 7px;
+    cursor: pointer;
+    border: 1px solid var(--border);
+  }
+
+  .btn-primary {
+    background: #3b82f6;
+    color: #fff;
+    border-color: #3b82f6;
+  }
+
+  .btn-secondary {
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text-primary);
+  }
+
+  .btn-danger {
+    background: rgba(239, 68, 68, 0.2);
+    color: #f87171;
+    border-color: rgba(239, 68, 68, 0.4);
+  }
+
+  .diag-ok {
+    font-size: 12.5px;
+    color: #34d399;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(16, 185, 129, 0.08);
+  }
+
+  .diag-item {
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid rgba(245, 158, 11, 0.32);
+    background: rgba(245, 158, 11, 0.07);
+    font-size: 12.5px;
+  }
+
+  .diag-item p {
+    margin: 4px 0 0;
+    color: var(--text-secondary);
   }
 </style>
