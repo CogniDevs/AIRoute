@@ -2,8 +2,11 @@ package probe
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -89,5 +92,35 @@ func TestProbeAllProvidersStream_WrapperAdaptsOnStart(t *testing.T) {
 		func(id string) { ids = append(ids, id) }, nil)
 	if len(res) != 0 || len(ids) != 0 {
 		t.Errorf("unexpected res=%v ids=%v", res, ids)
+	}
+}
+
+func TestProbeProxyTargetsCtx_UsesTargetHostnames(t *testing.T) {
+	p := NewProber(2 * time.Second)
+	var mu sync.Mutex
+	seen := make(map[string]bool)
+
+	dialFn := func(ctx context.Context, addr string) (net.Conn, error) {
+		mu.Lock()
+		seen[addr] = true
+		mu.Unlock()
+		return nil, errors.New("mock dial failure")
+	}
+
+	targets := []domain.ServiceTarget{domain.TargetClaude, domain.TargetChatGPT}
+	results := p.ProbeProxyTargetsCtx(context.Background(), dialFn, "socks5h://127.0.0.1:1080", targets)
+	if len(results) != 2 {
+		t.Fatalf("expected 2 results, got %d", len(results))
+	}
+	for _, r := range results {
+		if r.ProviderID != "upstream-proxy" || r.ProviderName != "socks5h://127.0.0.1:1080" {
+			t.Errorf("unexpected provider metadata: %+v", r)
+		}
+		if r.IsClean {
+			t.Errorf("expected failed probe on mock dial error, got clean: %+v", r)
+		}
+	}
+	if !seen["claude.ai:443"] || !seen["chatgpt.com:443"] {
+		t.Errorf("expected claude.ai:443 and chatgpt.com:443 to be dialed, got %v", seen)
 	}
 }

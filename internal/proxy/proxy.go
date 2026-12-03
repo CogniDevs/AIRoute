@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +30,7 @@ type Server struct {
 	domainToIP       map[string]string // domain -> routed gateway IP
 	domainToUpstream map[string]string // domain -> per-route external upstream proxy URL
 	upstreamProxy    string            // global/fallback external upstream proxy URL
+	strictProxyOnly  bool              // fail-closed: never fall back to direct dial when proxy mode is active
 }
 
 // NewServer creates a new local proxy server instance.
@@ -37,6 +39,59 @@ func NewServer() *Server {
 		domainToIP:       make(map[string]string),
 		domainToUpstream: make(map[string]string),
 	}
+}
+
+// NormalizeUpstreamProxyInput normalizes user-entered proxy strings into a validated URL.
+// Supports full URLs (http/https/socks5/socks5h) as well as shorthand formats such as
+// "ip:port", "user:pass@ip:port", and "ip:port:user:pass".
+func NormalizeUpstreamProxyInput(raw, defaultScheme string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	scheme := strings.ToLower(strings.TrimSpace(defaultScheme))
+	if scheme == "" {
+		scheme = "socks5h"
+	}
+
+	candidate := trimmed
+	if !strings.Contains(trimmed, "://") {
+		if parts := strings.SplitN(trimmed, ":", 4); len(parts) == 4 &&
+			!strings.ContainsAny(parts[0], "[]@") &&
+			parts[0] != "" && isValidPort(parts[1]) && parts[2] != "" {
+			// Format: host:port:user:pass (checked before '@' because password may contain '@')
+			u := &url.URL{
+				Scheme: scheme,
+				User:   url.UserPassword(parts[2], parts[3]),
+				Host:   net.JoinHostPort(parts[0], parts[1]),
+			}
+			candidate = u.String()
+		} else {
+			candidate = scheme + "://" + trimmed
+		}
+	}
+
+	u, err := ValidateUpstreamProxyURL(candidate)
+	if err != nil {
+		return "", err
+	}
+	if u == nil {
+		return "", nil
+	}
+	return u.String(), nil
+}
+
+func isValidPort(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	p, err := strconv.Atoi(s)
+	return err == nil && p >= 1 && p <= 65535
 }
 
 // ValidateUpstreamProxyURL validates an optional external upstream proxy URL.
@@ -63,14 +118,29 @@ func ValidateUpstreamProxyURL(raw string) (*url.URL, error) {
 
 // SetUpstreamProxy configures the optional global/fallback external upstream proxy URL.
 func (s *Server) SetUpstreamProxy(raw string) error {
-	trimmed := strings.TrimSpace(raw)
-	if _, err := ValidateUpstreamProxyURL(trimmed); err != nil {
+	normalized, err := NormalizeUpstreamProxyInput(raw, "socks5h")
+	if err != nil {
 		return err
 	}
 	s.mu.Lock()
-	s.upstreamProxy = trimmed
+	s.upstreamProxy = normalized
 	s.mu.Unlock()
 	return nil
+}
+
+// SetStrictProxyOnly toggles fail-closed mode: non-passthrough domains must go through
+// an upstream proxy and never fall back to a direct connection.
+func (s *Server) SetStrictProxyOnly(strict bool) {
+	s.mu.Lock()
+	s.strictProxyOnly = strict
+	s.mu.Unlock()
+}
+
+// IsStrictProxyOnly reports whether strict fail-closed proxy mode is active.
+func (s *Server) IsStrictProxyOnly() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.strictProxyOnly
 }
 
 // GetUpstreamProxy returns the configured global/fallback external upstream proxy URL.
@@ -191,10 +261,14 @@ func (s *Server) resolveDialPlan(host string) (routedIP, upstreamURL string) {
 	routeUpstream := s.domainToUpstream[key]
 	routedIP = s.domainToIP[key]
 	fallbackUpstream := s.upstreamProxy
+	strict := s.strictProxyOnly
 	s.mu.RUnlock()
 
 	if routeUpstream != "" {
 		return "", routeUpstream
+	}
+	if strict {
+		return "", fallbackUpstream
 	}
 	if routedIP != "" {
 		return routedIP, ""
@@ -205,7 +279,10 @@ func (s *Server) resolveDialPlan(host string) (routedIP, upstreamURL string) {
 func (s *Server) dialTarget(ctx context.Context, host, port string) (net.Conn, error) {
 	routedIP, upstreamURL := s.resolveDialPlan(host)
 	if upstreamURL != "" {
-		return dialViaUpstream(ctx, upstreamURL, net.JoinHostPort(host, port))
+		return DialViaUpstream(ctx, upstreamURL, net.JoinHostPort(host, port))
+	}
+	if s.IsStrictProxyOnly() && !domain.IsPassthroughDomain(host) {
+		return nil, fmt.Errorf("strict proxy mode: upstream proxy is not configured for %s", host)
 	}
 
 	targetAddr := net.JoinHostPort(host, port)
@@ -217,7 +294,8 @@ func (s *Server) dialTarget(ctx context.Context, host, port string) (net.Conn, e
 	return dialer.DialContext(ctx, "tcp", targetAddr)
 }
 
-func dialViaUpstream(ctx context.Context, upstreamURL, targetAddr string) (net.Conn, error) {
+// DialViaUpstream establishes a TCP connection to targetAddr through the given upstream proxy URL.
+func DialViaUpstream(ctx context.Context, upstreamURL, targetAddr string) (net.Conn, error) {
 	u, err := ValidateUpstreamProxyURL(upstreamURL)
 	if err != nil {
 		return nil, err
@@ -271,7 +349,15 @@ func dialViaUpstream(ctx context.Context, upstreamURL, targetAddr string) (net.C
 			conn = tlsConn
 		}
 
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			deadline = time.Now().Add(10 * time.Second)
+		}
+		_ = conn.SetDeadline(deadline)
+		stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+
 		if err := sendHTTPConnect(conn, targetAddr, u.User); err != nil {
+			stop()
 			_ = conn.Close()
 			return nil, err
 		}
@@ -279,14 +365,22 @@ func dialViaUpstream(ctx context.Context, upstreamURL, targetAddr string) (net.C
 		br := bufio.NewReader(conn)
 		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
 		if err != nil {
+			stop()
 			_ = conn.Close()
 			return nil, fmt.Errorf("read upstream CONNECT response: %w", err)
 		}
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
+			stop()
 			_ = conn.Close()
 			return nil, fmt.Errorf("upstream proxy CONNECT %s failed: %s", targetAddr, resp.Status)
 		}
+
+		if !stop() || ctx.Err() != nil {
+			_ = conn.Close()
+			return nil, ctx.Err()
+		}
+		_ = conn.SetDeadline(time.Time{})
 
 		if br.Buffered() > 0 {
 			return &bufferedConn{Conn: conn, r: br}, nil
@@ -370,21 +464,44 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
+	// Clear http.Server ReadTimeout/WriteTimeout deadlines so long-lived streams are not dropped after 30s.
+	_ = clientConn.SetDeadline(time.Time{})
 
 	// Signal to client that tunnel is ready
 	_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 
-	// Bidirectional tunnel
-	go func() {
-		defer targetConn.Close()
-		defer clientConn.Close()
-		_, _ = io.Copy(targetConn, clientConn)
-	}()
+	// Bidirectional tunnel with half-close support so client disconnects do not drop in-flight server data.
+	relayTunnel(clientConn, targetConn)
+}
+
+func relayTunnel(clientConn, targetConn net.Conn) {
+	var closeOnce sync.Once
+	closeBoth := func() {
+		closeOnce.Do(func() {
+			_ = clientConn.Close()
+			_ = targetConn.Close()
+		})
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	copySide := func(dst, src net.Conn) {
+		defer wg.Done()
+		_, _ = io.Copy(dst, src)
+		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			closeBoth()
+		}
+	}
+
+	go copySide(targetConn, clientConn)
+	go copySide(clientConn, targetConn)
 
 	go func() {
-		defer targetConn.Close()
-		defer clientConn.Close()
-		_, _ = io.Copy(clientConn, targetConn)
+		wg.Wait()
+		closeBoth()
 	}()
 }
 

@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
@@ -399,5 +400,60 @@ func TestProxyServer_ResolveDialPlanPrecedence(t *testing.T) {
 	ip, up = srv.resolveDialPlan("yandex.ru")
 	if ip != "" || up != "" {
 		t.Fatalf("yandex.ru: expected empty dial plan, got ip=%q up=%q", ip, up)
+	}
+}
+
+func TestNormalizeUpstreamProxyInput(t *testing.T) {
+	cases := []struct {
+		raw     string
+		scheme  string
+		want    string
+		wantErr bool
+	}{
+		{raw: "", scheme: "socks5h", want: ""},
+		{raw: "198.51.100.10:1080", scheme: "socks5h", want: "socks5h://198.51.100.10:1080"},
+		{raw: "alice:s3cr3t@198.51.100.10:1080", scheme: "socks5h", want: "socks5h://alice:s3cr3t@198.51.100.10:1080"},
+		{raw: "198.51.100.10:1080:alice:p@ss", scheme: "socks5h", want: "socks5h://alice:p%40ss@198.51.100.10:1080"},
+		{raw: "user:pa:ss@proxy.example.com:1080", scheme: "socks5h", want: "socks5h://user:pa%3Ass@proxy.example.com:1080"},
+		{raw: "https://user:pw@proxy.example.com:8443", scheme: "socks5h", want: "https://user:pw@proxy.example.com:8443"},
+		{raw: "ftp://127.0.0.1:21", scheme: "socks5h", wantErr: true},
+	}
+	for _, tc := range cases {
+		got, err := NormalizeUpstreamProxyInput(tc.raw, tc.scheme)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("NormalizeUpstreamProxyInput(%q) expected error, got %q", tc.raw, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("NormalizeUpstreamProxyInput(%q) unexpected error: %v", tc.raw, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("NormalizeUpstreamProxyInput(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestStrictProxyOnly_FailClosed(t *testing.T) {
+	srv := NewServer()
+	srv.UpdateRoutes(map[domain.ServiceTarget]domain.ServiceRoute{
+		domain.TargetClaude: {Target: domain.TargetClaude, Enabled: true, IP: "5.6.7.8"},
+	})
+	srv.SetStrictProxyOnly(true)
+
+	// In strict proxy mode, routedIP must be ignored and missing upstream must fail-closed.
+	ip, up := srv.resolveDialPlan("claude.ai")
+	if ip != "" || up != "" {
+		t.Fatalf("expected empty routedIP and upstream in strict mode without upstream, got ip=%q up=%q", ip, up)
+	}
+	if _, err := srv.dialTarget(context.Background(), "claude.ai", "443"); err == nil {
+		t.Fatal("expected fail-closed error in strict proxy mode when no upstream is set")
+	}
+
+	// Domestic passthrough domains still bypass strict proxy requirement.
+	if ip, up := srv.resolveDialPlan("yandex.ru"); ip != "" || up != "" {
+		t.Fatalf("expected empty plan for passthrough domain, got ip=%q up=%q", ip, up)
 	}
 }

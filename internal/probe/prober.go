@@ -12,9 +12,13 @@ import (
 	"airoute/internal/domain"
 )
 
+// DialAddrFunc dials a host:port address (used when probing through an upstream proxy).
+type DialAddrFunc func(ctx context.Context, targetAddr string) (net.Conn, error)
+
 // Prober performs network latency benchmarks and TLS anti-spoofing checks.
 type Prober struct {
-	Timeout time.Duration
+	Timeout  time.Duration
+	DialAddr DialAddrFunc
 }
 
 // NewProber creates a prober with default timeout.
@@ -93,15 +97,59 @@ func (c *ctxConn) Close() error {
 	return c.Conn.Close()
 }
 
-// dialCtx dials ip:443 honouring both p.Timeout and ctx cancellation.
-func (p *Prober) dialCtx(ctx context.Context, ip string) (net.Conn, error) {
-	d := &net.Dialer{Timeout: p.Timeout}
-	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ip, "443"))
+// dialHostCtx dials serverName:443 via DialAddr when probing through an upstream proxy,
+// or ip:443 directly otherwise, honouring both p.Timeout and ctx cancellation.
+func (p *Prober) dialHostCtx(ctx context.Context, ip, serverName string) (net.Conn, error) {
+	var (
+		conn net.Conn
+		err  error
+	)
+	if p.DialAddr != nil {
+		dialCtx := ctx
+		var cancel context.CancelFunc
+		if p.Timeout > 0 {
+			dialCtx, cancel = context.WithTimeout(ctx, p.Timeout)
+			defer cancel()
+		}
+		conn, err = p.DialAddr(dialCtx, net.JoinHostPort(serverName, "443"))
+	} else {
+		d := &net.Dialer{Timeout: p.Timeout}
+		conn, err = d.DialContext(ctx, "tcp", net.JoinHostPort(ip, "443"))
+	}
 	if err != nil {
 		return nil, err
 	}
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	return &ctxConn{Conn: conn, stop: stop}, nil
+}
+
+// ProbeProxyTargetsCtx checks all requested AI service targets through dialFn (e.g. an upstream proxy).
+func (p *Prober) ProbeProxyTargetsCtx(ctx context.Context, dialFn DialAddrFunc, proxyLabel string, targets []domain.ServiceTarget) []domain.ProbeResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(targets) == 0 {
+		targets = domain.AllServiceTargets
+	}
+	proxyProber := &Prober{
+		Timeout:  p.Timeout,
+		DialAddr: dialFn,
+	}
+
+	results := make([]domain.ProbeResult, len(targets))
+	var wg sync.WaitGroup
+	for i, target := range targets {
+		wg.Add(1)
+		go func(idx int, tgt domain.ServiceTarget) {
+			defer wg.Done()
+			res := proxyProber.ProbeTargetIPCtx(ctx, "", tgt)
+			res.ProviderID = "upstream-proxy"
+			res.ProviderName = proxyLabel
+			results[idx] = res
+		}(i, target)
+	}
+	wg.Wait()
+	return results
 }
 
 // resolveViaProviderCtx runs ResolveViaProvider but returns as soon as ctx is
@@ -190,7 +238,7 @@ func (p *Prober) ProbeIP(ip string, target domain.ServiceTarget) domain.ProbeRes
 }
 
 func (p *Prober) checkGemini(ctx context.Context, ip string) (bool, string) {
-	conn, err := p.dialCtx(ctx, ip)
+	conn, err := p.dialHostCtx(ctx, ip, "gemini.google.com")
 	if err != nil {
 		return false, fmt.Sprintf("TCP Timeout (%v)", err)
 	}
@@ -254,7 +302,7 @@ func (p *Prober) checkGemini(ctx context.Context, ip string) (bool, string) {
 }
 
 func (p *Prober) checkClaude(ctx context.Context, ip string) (bool, string) {
-	conn, err := p.dialCtx(ctx, ip)
+	conn, err := p.dialHostCtx(ctx, ip, "claude.ai")
 	if err != nil {
 		return false, "TCP Timeout"
 	}
@@ -303,7 +351,7 @@ func (p *Prober) checkClaude(ctx context.Context, ip string) (bool, string) {
 }
 
 func (p *Prober) checkChatGPT(ctx context.Context, ip string) (bool, string) {
-	conn, err := p.dialCtx(ctx, ip)
+	conn, err := p.dialHostCtx(ctx, ip, "chatgpt.com")
 	if err != nil {
 		return false, "TCP Timeout"
 	}
@@ -352,7 +400,7 @@ func (p *Prober) checkChatGPT(ctx context.Context, ip string) (bool, string) {
 }
 
 func (p *Prober) checkAntigravity(ctx context.Context, ip string) (bool, string) {
-	conn, err := p.dialCtx(ctx, ip)
+	conn, err := p.dialHostCtx(ctx, ip, "daily-cloudcode-pa.googleapis.com")
 	if err != nil {
 		return false, "TCP Timeout"
 	}
@@ -394,7 +442,7 @@ func (p *Prober) checkAntigravity(ctx context.Context, ip string) (bool, string)
 }
 
 func (p *Prober) checkCursor(ctx context.Context, ip string) (bool, string) {
-	conn, err := p.dialCtx(ctx, ip)
+	conn, err := p.dialHostCtx(ctx, ip, "cursor.com")
 	if err != nil {
 		return false, "TCP Timeout"
 	}
@@ -561,7 +609,7 @@ func classifyGrok(resp string) (bool, string) {
 // lowercased response (headers plus up to limit bytes in total). A non-empty
 // failure reason is returned when any stage fails.
 func (p *Prober) tlsExchangeCtx(ctx context.Context, ip, serverName, rawReq, certLabel string, limit int) (string, string) {
-	conn, err := p.dialCtx(ctx, ip)
+	conn, err := p.dialHostCtx(ctx, ip, serverName)
 	if err != nil {
 		return "", "TCP Timeout"
 	}

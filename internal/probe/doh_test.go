@@ -143,3 +143,29 @@ func TestParseDNSResponse(t *testing.T) {
 		t.Errorf("expected 5.129.221.64, got %s", ips[0])
 	}
 }
+
+func TestIsFilteredGatewayIP_FakeIPAndDPIStubs(t *testing.T) {
+	filtered := []string{
+		"198.18.0.1",
+		"198.19.255.254",
+		"0.0.0.1",
+		"8.6.112.0",
+		"8.47.69.0",
+		"127.0.0.1",
+		"10.0.0.1",
+		"192.168.1.1",
+		"142.250.150.95",
+	}
+	for _, raw := range filtered {
+		ip := net.ParseIP(raw)
+		if !IsFilteredGatewayIP(ip) {
+			t.Errorf("expected IsFilteredGatewayIP(%q) = true", raw)
+		}
+	}
+	for _, raw := range []string{"45.15.184.29", "46.29.165.153", "5.129.221.64"} {
+		ip := net.ParseIP(raw)
+		if IsFilteredGatewayIP(ip) {
+			t.Errorf("expected IsFilteredGatewayIP(%q) = false", raw)
+		}
+	}
+}

@@ -162,6 +162,17 @@ func IsFilteredGatewayIP(ip net.IP) bool {
 	b0 := ipv4[0]
 	b1 := ipv4[1]
 
+	// 0.0.0.0/8 and RFC 2544 / TUN FakeIP range (198.18.0.0/15)
+	if b0 == 0 || (b0 == 198 && (b1&0xfe) == 18) {
+		return true
+	}
+
+	// Known ISP DPI stub IPs
+	if (b0 == 8 && b1 == 6 && ipv4[2] == 112 && ipv4[3] == 0) ||
+		(b0 == 8 && b1 == 47 && ipv4[2] == 69 && ipv4[3] == 0) {
+		return true
+	}
+
 	// 142.* (Google)
 	if b0 == 142 {
 		return true

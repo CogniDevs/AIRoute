@@ -218,7 +218,7 @@ func TestDefaultProviders_DNSAIEndpoints(t *testing.T) {
 	if !ok {
 		t.Fatal("expected dns-ai provider in defaultProviders")
 	}
-	want := []string{"194.87.196.13", "45.15.184.29"}
+	want := []string{"45.15.184.29", "46.29.165.153"}
 	if len(p.FallbackIPs) != len(want) {
 		t.Fatalf("expected FallbackIPs %v, got %v", want, p.FallbackIPs)
 	}
