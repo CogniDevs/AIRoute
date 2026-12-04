@@ -1,10 +1,33 @@
 **English** | [Русский](README.ru.md)
 
-# AIRoute
+<div align="center">
+  <h1 style="border-bottom: none">AIRoute</h1>
+  <p>Zero-RAM hosts routing, Smart DNS, and fail-closed local proxy gateway for AI services and IDEs — without a system-wide VPN.</p>
+  <p>
+    <a href="https://github.com/CogniDevs/AIRoute/releases"><img src="https://img.shields.io/badge/Download-Releases-0078D4?style=for-the-badge&logo=github" alt="Releases" /></a>
+    <img src="https://img.shields.io/badge/Wails_v2-Go_%2B_Svelte-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Wails v2 Go + Svelte" />
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-2ea44f?style=for-the-badge" alt="MIT License" /></a>
+  </p>
+  <p>
+    <a href="#overview">Overview</a> •
+    <a href="#features">Features</a> •
+    <a href="#installation">Installation</a> •
+    <a href="#development--build">Build</a>
+  </p>
+</div>
 
 ## Overview
 
 **AIRoute** (binary `air`) routes AI service and IDE traffic via atomic OS `hosts` updates, Smart DNS, and a local fail-closed proxy gateway without a system-wide VPN.
+
+```mermaid
+flowchart LR
+  App["AI Agents & IDEs (Antigravity, Cursor, Claude, Codex)"] --> Mode{"Routing Mode"}
+  Mode -->|"Smart Hosts (0 MB RAM)"| Hosts["Atomic OS hosts + Smart DNS (DoH/DoT/DoQ)"]
+  Mode -->|"Proxy Shield (127.0.0.1:2080)"| Shield["Fail-Closed HTTP/SOCKS5 Gateway"]
+  Hosts --> AI["Gemini / Claude / OpenAI / Cursor"]
+  Shield --> AI
+```
 
 ## Features
 

@@ -1,10 +1,33 @@
 [English](README.md) | **Русский**
 
-# AIRoute
+<div align="center">
+  <h1 style="border-bottom: none">AIRoute</h1>
+  <p>Маршрутизация трафика к AI-сервисам и IDE через системный <code>hosts</code>, Smart DNS и fail-closed прокси-шлюз без системного VPN.</p>
+  <p>
+    <a href="https://github.com/CogniDevs/AIRoute/releases"><img src="https://img.shields.io/badge/Скачать-Releases-0078D4?style=for-the-badge&logo=github" alt="Releases" /></a>
+    <img src="https://img.shields.io/badge/Wails_v2-Go_%2B_Svelte-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Wails v2 Go + Svelte" />
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-2ea44f?style=for-the-badge" alt="MIT License" /></a>
+  </p>
+  <p>
+    <a href="#обзор">Обзор</a> •
+    <a href="#возможности">Возможности</a> •
+    <a href="#установка">Установка</a> •
+    <a href="#сборка-из-исходников">Сборка</a>
+  </p>
+</div>
 
 ## Обзор
 
 **AIRoute** (бинарник `air`) маршрутизирует трафик к AI-сервисам и IDE (Google Gemini, Claude AI, ChatGPT, Antigravity IDE, Cursor) через системный файл `hosts`, Smart DNS и локальный fail-closed прокси-шлюз без системного VPN.
+
+```mermaid
+flowchart LR
+  App["AI-агенты и IDE (Antigravity, Cursor, Claude, Codex)"] --> Mode{"Режим"}
+  Mode -->|"Smart Hosts (0 МБ RAM)"| Hosts["Атомарный hosts + Smart DNS (DoH/DoT/DoQ)"]
+  Mode -->|"Прокси-щит (127.0.0.1:2080)"| Shield["Fail-Closed HTTP/SOCKS5 шлюз"]
+  Hosts --> AI["Gemini / Claude / OpenAI / Cursor"]
+  Shield --> AI
+```
 
 ## Возможности
 
