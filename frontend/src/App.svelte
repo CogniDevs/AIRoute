@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
+  import { lang, setLang, t, translateBackendMessage } from './lib/i18n';
   import {
     GetStatus,
     GetProviders,
@@ -58,7 +59,7 @@
     active_provider: '',
     active_ip: '',
     latency_ms: 0,
-    message: 'Инициализация...',
+    message: $t('status.initializing'),
     routes: {},
     patched_count: 0,
     total_count: ALL_SERVICES.length,
@@ -260,14 +261,16 @@
     srvId: string,
     provs: domain.Provider[],
     st: domain.RouteState,
-    matrix: Record<string, domain.ProbeResult>
+    matrix: Record<string, domain.ProbeResult>,
+    currentLang: 'en' | 'ru' = $lang
   ): string {
     const prov = provs.find(p => p.id === provId);
     if (prov) {
-      if (!prov.enabled) return `${prov.name} (отключен)`;
+      if (!prov.enabled) return $t('routes.providerDisabledOption', { name: prov.name });
       const probe = matrix[`${prov.id}:${srvId}`];
       if (probe && !probe.is_clean) {
-        return `${prov.name} — недоступен (${probe.reason || 'ошибка'})`;
+        const reason = probe.reason ? translateBackendMessage(probe.reason, currentLang) : $t('common.unknownError');
+        return $t('routes.unavailableReason', { name: prov.name, reason });
       }
       return prov.name;
     }
@@ -357,7 +360,9 @@
         minLat: minLat === 999999 ? 0 : minLat,
         tested,
         clean: workingCount > 0,
-        reason: firstReason || (workingCount > 0 ? 'Рабочий' : 'Не проверен')
+        reason: firstReason
+          ? translateBackendMessage(firstReason, $lang)
+          : (workingCount > 0 ? $t('common.working') : $t('common.notTested'))
       };
     }
     return map;
@@ -467,7 +472,7 @@
         mergeProbeResults(data.results);
       }
       if (data && data.cancelled) {
-        showNotice('Сканирование отменено', 3000);
+        showNotice($t('notices.scanCancelled'), 3000);
       }
     });
   });
@@ -518,7 +523,7 @@
     try {
       await SetAutostart(next);
       autostartEnabled = next;
-      showNotice(next ? 'Автозапуск включён (свёрнуто в трей)' : 'Автозапуск отключён', 3000);
+      showNotice(next ? $t('notices.autostartEnabled') : $t('notices.autostartDisabled'), 3000);
     } catch (err: any) {
       errorMessage = String(err);
     } finally {
@@ -532,16 +537,16 @@
 
   function reportApplyOutcome(st: domain.RouteState, defaultSuccessMsg: string) {
     if (st.message === 'Подбор отменён') {
-      showNotice('Подбор маршрутов отменён', 3000);
+      showNotice($t('notices.selectionCancelled'), 3000);
       return;
     }
     const failedKeys = Object.keys(st.failed_targets || {});
     if (failedKeys.length > 0) {
       const failedNames = failedKeys.map(id => getServiceName(id)).join(', ');
       if (st.patched_count === 0) {
-        errorMessage = `Нет подходящих DNS для: ${failedNames}`;
+        errorMessage = $t('notices.noSuitableDnsFor', { names: failedNames });
       } else {
-        showNotice(`Маршруты обновлены (${st.patched_count}). Нет подходящих DNS для: ${failedNames}`, 5000);
+        showNotice($t('notices.routesUpdatedPartial', { count: st.patched_count, failedNames }), 5000);
       }
       return;
     }
@@ -566,12 +571,12 @@
     try {
       const enabled = getEnabledTargets();
       if (enabled.length === 0) {
-        errorMessage = 'Включите хотя бы один сервис для маршрутизации';
+        errorMessage = $t('notices.enableOneService');
         return;
       }
       status = await ApplyAutoBest(enabled);
       syncTargetProvidersFromStatus(status);
-      reportApplyOutcome(status, 'Лучшие шлюзы подобраны и записаны в hosts');
+      reportApplyOutcome(status, $t('notices.autoBestApplied'));
     } catch (err: any) {
       errorMessage = String(err);
     } finally {
@@ -588,7 +593,7 @@
       const enabled = getEnabledTargets();
       status = await ApplyRoutes(targetProvider, enabled);
       syncTargetProvidersFromStatus(status);
-      reportApplyOutcome(status, 'Маршруты успешно обновлены в hosts');
+      reportApplyOutcome(status, $t('notices.routesUpdated'));
     } catch (err: any) {
       errorMessage = String(err);
     } finally {
@@ -603,7 +608,7 @@
     showNotice('');
     try {
       status = await ClearRoutes();
-      showNotice('Файл hosts успешно очищен от правил AIRoute', 4000);
+      showNotice($t('notices.hostsCleared'), 4000);
     } catch (err: any) {
       errorMessage = String(err);
     } finally {
@@ -613,7 +618,7 @@
 
   async function handleTestAll() {
     if (selectedServerTargets.length === 0) {
-      errorMessage = 'Выберите хотя бы один сервис для замера пинга';
+      errorMessage = $t('notices.selectOneServiceForPing');
       return;
     }
     isScanning = true;
@@ -641,7 +646,7 @@
     try {
       const enabled = getEnabledTargets();
       if (enabled.length === 0) {
-        errorMessage = 'Включите хотя бы один сервис на вкладке «Маршруты»';
+        errorMessage = $t('notices.enableOneServiceOnSmartHosts');
         return;
       }
       const nextSelections = { ...targetProvider };
@@ -655,19 +660,19 @@
 
       const provName = providers.find(p => p.id === provId)?.name || provId;
       if (status.message === 'Подбор отменён') {
-        showNotice('Применение отменено', 3000);
+        showNotice($t('notices.applyCancelled'), 3000);
         return;
       }
       const failedKeys = Object.keys(status.failed_targets || {});
       if (failedKeys.length > 0) {
         const failedNames = failedKeys.map(id => getServiceName(id)).join(', ');
         if (failedKeys.length >= enabled.length) {
-          errorMessage = `На "${provName}" нет подходящих DNS ни для одного из выбранных сервисов`;
+          errorMessage = $t('notices.providerNoSuitableDns', { provName });
         } else {
-          showNotice(`"${provName}" применён (${status.patched_count}). Нет подходящих DNS для: ${failedNames}`, 5000);
+          showNotice($t('notices.providerAppliedPartial', { provName, count: status.patched_count, failedNames }), 5000);
         }
       } else {
-        showNotice(`Все выбранные сервисы переключены на "${provName}"`, 4000);
+        showNotice($t('notices.providerAppliedAll', { provName }), 4000);
       }
     } catch (err: any) {
       errorMessage = String(err);
@@ -680,7 +685,7 @@
   async function handleToggleProxy() {
     const port = Number(localProxyPort);
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      errorMessage = 'Укажите корректный порт локального шлюза (1–65535)';
+      errorMessage = $t('notices.invalidProxyPort');
       return;
     }
     isTogglingProxy = true;
@@ -702,9 +707,9 @@
       status = await SetUpstreamProxy(upstreamProxyInput.trim());
       upstreamProxyInput = status.upstream_proxy || '';
       if (upstreamProxyInput) {
-        showNotice('Внешний upstream-прокси сохранён', 3000);
+        showNotice($t('notices.upstreamSaved'), 3000);
       } else {
-        showNotice('Внешний upstream-прокси отключён', 3000);
+        showNotice($t('notices.upstreamDisabled'), 3000);
       }
     } catch (err: any) {
       errorMessage = String(err);
@@ -716,7 +721,7 @@
   function copyProxyEnv() {
     const addr = status.proxy_addr || `127.0.0.1:${localProxyPort || 2080}`;
     navigator.clipboard.writeText(`http://${addr}`);
-    showNotice(`Адрес прокси http://${addr} скопирован в буфер`, 3000);
+    showNotice($t('notices.proxyAddrCopied', { addr }), 3000);
   }
 
   function handleWindowClick(e: MouseEvent) {
@@ -753,7 +758,7 @@
       const target = upstreamProxyInput.trim() || status.upstream_proxy || '';
       const enabled = getEnabledTargets();
       proxyProbeResults = await TestUpstreamProxy(target, enabled);
-      showNotice('Проверка прокси по AI-сервисам завершена', 3000);
+      showNotice($t('notices.proxyProbeDone'), 3000);
     } catch (err: any) {
       errorMessage = String(err);
     } finally {
@@ -768,8 +773,8 @@
       aiApps = await ConfigureAIAppProxy(appItem.id, !appItem.proxyEnabled);
       showNotice(
         !appItem.proxyEnabled
-          ? `${appItem.name}: прокси AIRoute включён`
-          : `${appItem.name}: прокси AIRoute отключён`,
+          ? $t('notices.appProxyEnabled', { name: appItem.name })
+          : $t('notices.appProxyDisabled', { name: appItem.name }),
         3000
       );
     } catch (err: any) {
@@ -786,8 +791,8 @@
       aiApps = await ToggleAppKillSwitch(appItem.id, !appItem.killSwitchActive);
       showNotice(
         !appItem.killSwitchActive
-          ? `${appItem.name}: kill-switch включён`
-          : `${appItem.name}: kill-switch отключён`,
+          ? $t('notices.appKillSwitchEnabled', { name: appItem.name })
+          : $t('notices.appKillSwitchDisabled', { name: appItem.name }),
         3000
       );
     } catch (err: any) {
@@ -815,7 +820,7 @@
 
   async function handleSaveEditedProvider() {
     if (!editingProvider || !editName.trim() || !editEndpoint.trim()) {
-      errorMessage = 'Укажите название и адрес сервера';
+      errorMessage = $t('notices.enterNameAndEndpointEdit');
       return;
     }
     try {
@@ -834,7 +839,7 @@
       await UpdateProvider(updated);
       await loadProviders();
       closeEditModal();
-      showNotice(`Сервер "${updated.name}" сохранен`, 3000);
+      showNotice($t('notices.serverSaved', { name: updated.name }), 3000);
     } catch (err: any) {
       errorMessage = String(err);
     }
@@ -850,11 +855,11 @@
   }
 
   async function handleResetProviders() {
-    if (!confirm('Сбросить все серверы к стандартным заводским настройкам?')) return;
+    if (!confirm($t('notices.confirmResetProviders'))) return;
     try {
       await ResetDefaultProviders();
       await loadProviders();
-      showNotice('Серверы сброшены к значениям по умолчанию', 3000);
+      showNotice($t('notices.providersReset'), 3000);
     } catch (err: any) {
       errorMessage = String(err);
     }
@@ -867,7 +872,7 @@
     try {
       const count = await SyncCatalog();
       await loadProviders();
-      showNotice(`Синхронизировано ${count} серверов из онлайн-каталога`, 4000);
+      showNotice($t('notices.catalogSynced', { count }), 4000);
     } catch (err: any) {
       errorMessage = String(err);
     } finally {
@@ -879,13 +884,13 @@
     const textToCopy = prov.endpoint || (prov.gateways && prov.gateways[0]) || '';
     if (textToCopy) {
       navigator.clipboard.writeText(textToCopy);
-      showNotice(`Адрес "${textToCopy}" скопирован в буфер`, 3000);
+      showNotice($t('notices.endpointCopied', { text: textToCopy }), 3000);
     }
   }
 
   async function handleAddCustom() {
     if (!newName.trim() || !newEndpoint.trim()) {
-      errorMessage = 'Введите название и адрес сервера';
+      errorMessage = $t('notices.enterNameAndEndpointAdd');
       return;
     }
     try {
@@ -906,7 +911,7 @@
       newIP = '';
       await loadProviders();
       activeTab = 'servers';
-      showNotice(`Сервер "${p.name}" добавлен`, 3000);
+      showNotice($t('notices.serverAdded', { name: p.name }), 3000);
     } catch (err: any) {
       errorMessage = String(err);
     }
@@ -917,7 +922,7 @@
       await RemoveCustomProvider(id);
       probeResults = probeResults.filter(r => r.provider_id !== id);
       await loadProviders();
-      showNotice('Сервер удален', 3000);
+      showNotice($t('notices.serverRemoved'), 3000);
     } catch (err: any) {
       errorMessage = String(err);
     }
@@ -934,14 +939,14 @@
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
           <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
         </svg>
-        <span>Smart Hosts</span>
+        <span>{$t('nav.smartHosts')}</span>
       </button>
 
       <button class="nav-item" class:active={activeTab === 'proxy'} on:click={() => activeTab = 'proxy'}>
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
           <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
         </svg>
-        <span>Прокси-щит</span>
+        <span>{$t('nav.proxyShield')}</span>
         {#if conflicts?.hasConflicts}
           <span class="count-pill warn-pill">{conflicts.items.length}</span>
         {/if}
@@ -954,7 +959,7 @@
           <line x1="6" y1="6" x2="6.01" y2="6"></line>
           <line x1="6" y1="18" x2="6.01" y2="18"></line>
         </svg>
-        <span>DNS-серверы</span>
+        <span>{$t('nav.dnsGateways')}</span>
         <span class="count-pill">{providers.length}</span>
       </button>
 
@@ -963,9 +968,24 @@
           <circle cx="12" cy="12" r="3"></circle>
           <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
         </svg>
-        <span>Настройки</span>
+        <span>{$t('nav.settings')}</span>
       </button>
     </nav>
+
+    <div class="lang-switcher" role="group" aria-label={$t('nav.langLabel')}>
+      <button
+        type="button"
+        class="lang-btn"
+        class:active={$lang === 'en'}
+        on:click={() => setLang('en')}
+      >EN</button>
+      <button
+        type="button"
+        class="lang-btn"
+        class:active={$lang === 'ru'}
+        on:click={() => setLang('ru')}
+      >RU</button>
+    </div>
   </header>
 
   <!-- Notifications -->
@@ -976,8 +996,8 @@
         <line x1="12" y1="8" x2="12" y2="12"></line>
         <line x1="12" y1="16" x2="12.01" y2="16"></line>
       </svg>
-      <span>{errorMessage}</span>
-      <button class="icon-close" on:click={() => errorMessage = ''} aria-label="Закрыть">
+      <span>{translateBackendMessage(errorMessage, $lang)}</span>
+      <button class="icon-close" on:click={() => errorMessage = ''} aria-label={$t('common.close')}>
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
           <line x1="18" y1="6" x2="6" y2="18"></line>
           <line x1="6" y1="6" x2="18" y2="18"></line>
@@ -993,7 +1013,7 @@
         <polyline points="22 4 12 14.01 9 11.01"></polyline>
       </svg>
       <span>{successNotice}</span>
-      <button class="icon-close" on:click={() => showNotice('')} aria-label="Закрыть">
+      <button class="icon-close" on:click={() => showNotice('')} aria-label={$t('common.close')}>
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
           <line x1="18" y1="6" x2="6" y2="18"></line>
           <line x1="6" y1="6" x2="18" y2="18"></line>
@@ -1014,23 +1034,25 @@
               <span class="status-indicator" class:active={status.patched_count > 0}></span>
               <span class="hero-title">
                 {#if status.patched_count > 0}
-                  Пропатчено {status.patched_count} из {status.total_count} сервисов
+                  {$t('routes.patchedSummary', { patched: status.patched_count, total: status.total_count })}
                 {:else}
-                  Правила не применены — стандартный DNS
+                  {$t('routes.notApplied')}
                 {/if}
               </span>
             </div>
             {#if isScanning || isApplying}
               <div class="hero-subline hero-progress-text" title={probeProgress.current_name || ''}>
                 {#if probeProgress.total > 0}
-                  Проверка шлюзов: {probeProgress.done} / {probeProgress.total}{#if probeProgress.current_name} — {probeProgress.current_name}{/if}
+                  {probeProgress.current_name
+                    ? $t('routes.probingProgressNamed', { done: probeProgress.done, total: probeProgress.total, name: probeProgress.current_name })
+                    : $t('routes.probingProgress', { done: probeProgress.done, total: probeProgress.total })}
                 {:else}
-                  Подбор и применение маршрутов...
+                  {$t('routes.selectingAndApplying')}
                 {/if}
               </div>
             {:else}
               <div class="hero-subline hero-path" title={status.hosts_path}>
-                <span>hosts:</span> {status.hosts_path || 'Определяется...'}
+                <span>hosts:</span> {status.hosts_path || $t('routes.detectingPath')}
               </div>
             {/if}
           </div>
@@ -1039,22 +1061,22 @@
             <button class="btn-action primary" disabled={isApplying || isScanning} on:click={handleAutoBest}>
               {#if isApplying}
                 <span class="mini-spinner"></span>
-                <span>Применение...</span>
+                <span>{$t('common.applying')}</span>
               {:else}
                 <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
                   <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
                 </svg>
-                <span>Подобрать лучшие и применить</span>
+                <span>{$t('routes.autoBestApply')}</span>
               {/if}
             </button>
 
             <button class="btn-action secondary" disabled={isApplying || isScanning} on:click={handleApplyManual}>
-              <span>Применить</span>
+              <span>{$t('common.apply')}</span>
             </button>
 
             {#if isScanning || isApplying}
               <button class="btn-action danger" disabled={isCancelling} on:click={handleCancelProbe}>
-                <span>{isCancelling ? 'Отмена...' : 'Отменить'}</span>
+                <span>{isCancelling ? $t('common.cancelling') : $t('common.cancel')}</span>
               </button>
             {/if}
 
@@ -1064,7 +1086,7 @@
                   <polyline points="3 6 5 6 21 6"></polyline>
                   <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
                 </svg>
-                <span>Откатить hosts</span>
+                <span>{$t('routes.rollbackHosts')}</span>
               </button>
             {/if}
           </div>
@@ -1082,12 +1104,11 @@
 
         <div class="hosts-hint-banner">
           <div class="hosts-hint-text">
-            <strong>Smart Hosts</strong> меняет только системный файл <code>hosts</code> без фонового процесса.
-            Если включён туннельный VPN, он перекроет <code>hosts</code> — используйте вкладку
-            <button class="link-inline" on:click={() => activeTab = 'proxy'}>Прокси-щит</button>.
+            <strong>Smart Hosts</strong> {$t('routes.hintPrefix')} <code>hosts</code> {$t('routes.hintMiddle')} <code>hosts</code> —
+            <button class="link-inline" on:click={() => activeTab = 'proxy'}>{$t('routes.hintLink')}</button>.
           </div>
           {#if conflicts?.vpnActive}
-            <span class="badge badge-warn">Активен VPN-туннель</span>
+            <span class="badge badge-warn">{$t('routes.vpnActiveBadge')}</span>
           {/if}
         </div>
 
@@ -1095,7 +1116,7 @@
         <div class="routes-filter-row">
           <label class="toggle-label">
             <input type="checkbox" bind:checked={hideBrokenInSelectors} />
-            <span>Скрывать заведомо нерабочие шлюзы в списках выбора</span>
+            <span>{$t('routes.hideBrokenInSelectors')}</span>
           </label>
         </div>
 
@@ -1113,7 +1134,7 @@
                   <div class="service-name-row">
                     <span class="service-name">{srv.name}</span>
                     {#if status.routes && status.routes[srv.id] && status.routes[srv.id].enabled}
-                      <span class="badge-active">hosts активен</span>
+                      <span class="badge-active">{$t('routes.hostsActiveBadge')}</span>
                     {/if}
                   </div>
                   <span class="service-domains">{srv.desc}</span>
@@ -1130,10 +1151,10 @@
                       {/if}
                     {:else if status.failed_targets?.[srv.id] || status.routes?.[srv.id]?.error}
                       <span class="route-error-badge">
-                        {status.failed_targets?.[srv.id] || status.routes?.[srv.id]?.error || 'Нет подходящих DNS'}
+                        {translateBackendMessage(status.failed_targets?.[srv.id] || status.routes?.[srv.id]?.error || '', $lang) || $t('routes.noSuitableDns')}
                       </span>
                     {:else}
-                      <span class="route-inactive">Маршрутизация выключена (прямое соединение)</span>
+                      <span class="route-inactive">{$t('routes.directConnection')}</span>
                     {/if}
                   </div>
                 </div>
@@ -1141,19 +1162,19 @@
 
               <!-- Provider Selector Dropdown -->
               <div class="service-selector">
-                <span class="sel-label">Шлюз:</span>
+                <span class="sel-label">{$t('routes.gatewayLabel')}</span>
                 <select bind:value={targetProvider[srv.id]} disabled={!targetEnabled[srv.id]}>
                   <option value="auto">
-                    Авто (лучший: {bestGlobalByService[srv.id]?.provider_name ? `${bestGlobalByService[srv.id]?.provider_name} — ${bestGlobalByService[srv.id]?.latency_ms} ms` : 'будет подобран'})
+                    {$t('routes.autoBestOption', { best: bestGlobalByService[srv.id]?.provider_name ? `${bestGlobalByService[srv.id]?.provider_name} — ${bestGlobalByService[srv.id]?.latency_ms} ms` : $t('routes.willBeSelected') })}
                   </option>
 
                   {#if targetProvider[srv.id] && targetProvider[srv.id] !== 'auto' && !isProviderInMainOptions(targetProvider[srv.id], srv.id, providers, probeMatrix, hideBrokenInSelectors)}
                     <option value={targetProvider[srv.id]}>
-                      {getFallbackProviderLabel(targetProvider[srv.id], srv.id, providers, status, probeMatrix)}
+                      {getFallbackProviderLabel(targetProvider[srv.id], srv.id, providers, status, probeMatrix, $lang)}
                     </option>
                   {/if}
 
-                  <optgroup label="Рабочие серверы">
+                  <optgroup label={$t('routes.workingServersGroup')}>
                     {#each providers as prov}
                       {#if prov.enabled && (!probeMatrix[`${prov.id}:${srv.id}`] || probeMatrix[`${prov.id}:${srv.id}`].is_clean)}
                         <option value={prov.id}>
@@ -1167,11 +1188,11 @@
                   </optgroup>
 
                   {#if !hideBrokenInSelectors}
-                    <optgroup label="Недоступные для этого сервиса">
+                    <optgroup label={$t('routes.unavailableForServiceGroup')}>
                       {#each providers as prov}
                         {#if prov.enabled && probeMatrix[`${prov.id}:${srv.id}`] && !probeMatrix[`${prov.id}:${srv.id}`].is_clean}
                           <option value={prov.id} disabled={targetProvider[srv.id] !== prov.id}>
-                            {prov.name} — недоступен ({probeMatrix[`${prov.id}:${srv.id}`].reason || 'ошибка'})
+                            {$t('routes.unavailableReason', { name: prov.name, reason: probeMatrix[`${prov.id}:${srv.id}`].reason ? translateBackendMessage(probeMatrix[`${prov.id}:${srv.id}`].reason, $lang) : $t('common.unknownError') })}
                           </option>
                         {/if}
                       {/each}
@@ -1192,13 +1213,13 @@
           <div class="proxy-banner">
             <div class="proxy-info">
               <div class="proxy-header">
-                <span class="proxy-title">Внешний прокси</span>
+                <span class="proxy-title">{$t('proxy.upstreamTitle')}</span>
                 <span
                   class="tag-noroot has-tip"
-                  title="При сбое или отсутствии внешнего прокси локальный шлюз возвращает ошибку (502) и никогда не пускает трафик напрямую с вашим реальным IP."
+                  title={$t('proxy.failClosedTip')}
                 >Fail-Closed</span>
                 <span class="muted-inline">
-                  {status.proxy_running ? `Шлюз активен: ${status.proxy_addr}` : 'Локальный шлюз выключен'}
+                  {status.proxy_running ? $t('proxy.gatewayActive', { addr: status.proxy_addr }) : $t('proxy.gatewayStopped')}
                 </span>
               </div>
 
@@ -1208,21 +1229,21 @@
                     type="text"
                     class="proxy-upstream-input"
                     bind:value={upstreamProxyInput}
-                    placeholder="Введите адрес прокси"
-                    aria-label="Внешний upstream-прокси"
+                    placeholder={$t('proxy.upstreamPlaceholder')}
+                    aria-label={$t('proxy.upstreamAriaLabel')}
                   />
                   <button
                     type="button"
                     class="btn-help-icon"
                     class:active={showProxyFormatHelp}
-                    title="Поддерживаемые форматы прокси"
-                    aria-label="Поддерживаемые форматы прокси"
+                    title={$t('proxy.formatsTip')}
+                    aria-label={$t('proxy.formatsTip')}
                     on:click|stopPropagation={() => showProxyFormatHelp = !showProxyFormatHelp}
                   >?</button>
                 </div>
 
-                <label class="port-field" title="Локальный порт шлюза AIRoute на 127.0.0.1">
-                  <span>Порт</span>
+                <label class="port-field" title={$t('proxy.portTip')}>
+                  <span>{$t('proxy.portLabel')}</span>
                   <input
                     type="number"
                     min="1"
@@ -1230,7 +1251,7 @@
                     class="port-input"
                     bind:value={localProxyPort}
                     disabled={status.proxy_running}
-                    aria-label="Порт локального шлюза"
+                    aria-label={$t('proxy.portAriaLabel')}
                   />
                 </label>
 
@@ -1239,15 +1260,15 @@
                   disabled={isSavingUpstream}
                   on:click={handleSaveUpstreamProxy}
                 >
-                  {isSavingUpstream ? 'Сохранение...' : 'Применить'}
+                  {isSavingUpstream ? $t('proxy.saving') : $t('common.apply')}
                 </button>
                 <button
                   class="btn-upstream-test"
                   disabled={isTestingProxy}
                   on:click={handleTestUpstreamProxy}
-                  title="Проверить доступность и задержку каждого AI-сервиса через указанный прокси"
+                  title={$t('proxy.testTip')}
                 >
-                  {isTestingProxy ? 'Проверка...' : 'Проверить'}
+                  {isTestingProxy ? $t('common.checking') : $t('common.check')}
                 </button>
               </div>
             </div>
@@ -1258,8 +1279,8 @@
                 class:active={status.proxy_running}
                 disabled={isTogglingProxy}
                 on:click={handleToggleProxy}
-                title={status.proxy_running ? 'Остановить локальный шлюз' : 'Запустить локальный шлюз'}
-                aria-label={status.proxy_running ? 'Остановить локальный шлюз' : 'Запустить локальный шлюз'}
+                title={status.proxy_running ? $t('proxy.stopGateway') : $t('proxy.startGateway')}
+                aria-label={status.proxy_running ? $t('proxy.stopGateway') : $t('proxy.startGateway')}
               >
                 {#if isTogglingProxy}
                   <span class="mini-spinner"></span>
@@ -1272,7 +1293,7 @@
               </button>
 
               {#if status.proxy_running}
-                <button class="btn-copy btn-copy-compact" on:click={copyProxyEnv} title="Скопировать адрес локального шлюза">
+                <button class="btn-copy btn-copy-compact" on:click={copyProxyEnv} title={$t('proxy.copyGatewayTip')}>
                   <span>{status.proxy_addr || `127.0.0.1:${localProxyPort}`}</span>
                   <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
                     <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
@@ -1284,10 +1305,10 @@
           </div>
 
           {#if showProxyFormatHelp}
-            <div class="proxy-format-popover" role="region" aria-label="Форматы ввода прокси">
+            <div class="proxy-format-popover" role="region" aria-label={$t('proxy.formatPopoverAria')}>
               <div class="popover-head">
-                <strong>Поддерживаемые форматы прокси (текст можно выделить и скопировать)</strong>
-                <button type="button" class="icon-close" on:click={() => showProxyFormatHelp = false} aria-label="Закрыть подсказку">
+                <strong>{$t('proxy.formatPopoverTitle')}</strong>
+                <button type="button" class="icon-close" on:click={() => showProxyFormatHelp = false} aria-label={$t('proxy.closeHelpAria')}>
                   <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
                     <line x1="18" y1="6" x2="6" y2="18"></line>
                     <line x1="6" y1="6" x2="18" y2="18"></line>
@@ -1295,10 +1316,10 @@
                 </button>
               </div>
               <div class="popover-grid">
-                <div><span class="fmt-label">SOCKS5H (DNS через прокси, рекомендуется):</span> <code>socks5h://user:pass@host:1080</code></div>
-                <div><span class="fmt-label">SOCKS5 / HTTP / HTTPS:</span> <code>socks5://user:pass@host:1080</code>, <code>http://user:pass@host:8080</code>, <code>https://host:443</code></div>
-                <div><span class="fmt-label">Короткий формат:</span> <code>ip:port:user:pass</code> или <code>user:pass@ip:port</code></div>
-                <div><span class="fmt-label">Режим Fail-Closed:</span> при обрыве внешнего прокси трафик блокируется (502) и не уходит напрямую с реальным IP.</div>
+                <div><span class="fmt-label">{$t('proxy.fmtSocks5hLabel')}</span> <code>socks5h://user:pass@host:1080</code></div>
+                <div><span class="fmt-label">{$t('proxy.fmtOtherLabel')}</span> <code>socks5://user:pass@host:1080</code>, <code>http://user:pass@host:8080</code>, <code>https://host:443</code></div>
+                <div><span class="fmt-label">{$t('proxy.fmtShortLabel')}</span> <code>ip:port:user:pass</code> / <code>user:pass@ip:port</code></div>
+                <div><span class="fmt-label">{$t('proxy.fmtFailClosedLabel')}</span> {$t('proxy.fmtFailClosedDesc')}</div>
               </div>
             </div>
           {/if}
@@ -1306,14 +1327,14 @@
 
         <div class="vpn-note-bar">
           <p>
-            Если на ПК включён системный VPN на весь трафик, добавьте <code>AIRoute</code> (или IP вашего внешнего прокси) в исключения (Split Tunneling) VPN-клиента, чтобы избежать двойного туннеля.
+            {$t('proxy.vpnNotePrefix')} <code>AIRoute</code> {$t('proxy.vpnNoteSuffix')}
           </p>
         </div>
 
         {#if proxyProbeResults.length > 0}
           <div class="section-card">
             <div class="section-header-row">
-              <h3>Проверка прокси по AI-сервисам</h3>
+              <h3>{$t('proxy.probeCardTitle')}</h3>
               <span class="muted-text">{proxyProbeResults[0].provider_name}</span>
             </div>
             <div class="proxy-probe-grid">
@@ -1321,9 +1342,9 @@
                 <div class="probe-chip" class:ok={res.is_clean} class:fail={!res.is_clean}>
                   <div class="probe-chip-top">
                     <strong>{res.target}</strong>
-                    <span>{res.is_clean ? `${res.latency_ms} мс` : 'Ошибка'}</span>
+                    <span>{res.is_clean ? `${res.latency_ms} ${$t('common.ms')}` : $t('common.error')}</span>
                   </div>
-                  <div class="probe-chip-reason">{res.reason}</div>
+                  <div class="probe-chip-reason">{translateBackendMessage(res.reason, $lang)}</div>
                 </div>
               {/each}
             </div>
@@ -1334,10 +1355,10 @@
         <div class="section-card">
           <div class="section-header-row">
             <div>
-              <h3>AI-агенты и IDE</h3>
-              <p class="muted-text">Направляет трафик выбранных клиентов через локальный шлюз <code>127.0.0.1:2080</code> без глобального системного прокси.</p>
+              <h3>{$t('proxy.agentsTitle')}</h3>
+              <p class="muted-text">{$t('proxy.agentsDescPrefix')} <code>127.0.0.1:2080</code> {$t('proxy.agentsDescSuffix')}</p>
             </div>
-            <button class="btn-secondary btn-sm" on:click={refreshAIApps}>Обновить</button>
+            <button class="btn-secondary btn-sm" on:click={refreshAIApps}>{$t('common.refresh')}</button>
           </div>
 
           <div class="apps-list">
@@ -1347,9 +1368,9 @@
                   <div class="app-title-line">
                     <strong>{appItem.name}</strong>
                     {#if appItem.installed}
-                      <span class="badge badge-ok">Установлен</span>
+                      <span class="badge badge-ok">{$t('proxy.installed')}</span>
                     {:else}
-                      <span class="badge badge-muted">Не найден</span>
+                      <span class="badge badge-muted">{$t('proxy.notFound')}</span>
                     {/if}
                     <span class="muted-text">{appItem.method}</span>
                   </div>
@@ -1357,7 +1378,7 @@
                     <div class="app-path">{appItem.installPath}</div>
                   {/if}
                   {#if appItem.note}
-                    <div class="muted-text">{appItem.note}</div>
+                    <div class="muted-text">{translateBackendMessage(appItem.note, $lang)}</div>
                   {/if}
                 </div>
 
@@ -1370,7 +1391,7 @@
                       disabled={!appItem.installed || busyAppId === appItem.id}
                       on:click={() => handleToggleAppProxy(appItem)}
                     >
-                      {appItem.proxyEnabled ? 'Отключить прокси' : 'Подключить прокси'}
+                      {appItem.proxyEnabled ? $t('proxy.disableProxy') : $t('proxy.enableProxy')}
                     </button>
                   {/if}
                   <button
@@ -1378,10 +1399,10 @@
                     class:btn-danger={appItem.killSwitchActive}
                     class:btn-secondary={!appItem.killSwitchActive}
                     disabled={!appItem.installed || busyAppId === appItem.id}
-                    title="Блокирует в брандмауэре Windows прямой выход приложения в сеть (IPv4 и IPv6), разрешая только локальный шлюз AIRoute."
+                    title={$t('proxy.killSwitchTip')}
                     on:click={() => handleToggleAppKillSwitch(appItem)}
                   >
-                    {appItem.killSwitchActive ? 'Kill-Switch: ВКЛ' : 'Kill-Switch'}
+                    {appItem.killSwitchActive ? $t('proxy.killSwitchOn') : $t('proxy.killSwitchOff')}
                   </button>
                 </div>
               </div>
@@ -1393,22 +1414,22 @@
         <div class="section-card">
           <div class="section-header-row">
             <div>
-              <h3>Диагностика конфликтов</h3>
-              <p class="muted-text">Проверка активных VPN-туннелей, сторонних переменных прокси и посторонних записей в hosts.</p>
+              <h3>{$t('proxy.conflictsTitle')}</h3>
+              <p class="muted-text">{$t('proxy.conflictsDesc')}</p>
             </div>
             <button class="btn-secondary btn-sm" disabled={isCheckingConflicts} on:click={refreshConflicts}>
-              {isCheckingConflicts ? 'Проверка...' : 'Проверить'}
+              {isCheckingConflicts ? $t('common.checking') : $t('common.check')}
             </button>
           </div>
 
           {#if !conflicts || !conflicts.hasConflicts}
-            <div class="diag-ok">Конфликтов окружения не обнаружено.</div>
+            <div class="diag-ok">{$t('proxy.noConflicts')}</div>
           {:else}
             <div class="diag-list">
               {#each conflicts.items as item}
                 <div class="diag-item">
-                  <strong>{item.title}</strong>
-                  <p>{item.detail}</p>
+                  <strong>{translateBackendMessage(item.title, $lang)}</strong>
+                  <p>{translateBackendMessage(item.detail, $lang)}</p>
                 </div>
               {/each}
             </div>
@@ -1421,43 +1442,43 @@
       <div class="servers-view">
         <div class="view-toolbar">
           <div class="toolbar-info">
-            <h2>Доступные DNS-шлюзы</h2>
-            <p>Ранжирование по покрытию выбранных сервисов и среднему пингу</p>
+            <h2>{$t('servers.title')}</h2>
+            <p>{$t('servers.subtitle')}</p>
           </div>
           <div class="toolbar-controls">
             <label class="toggle-label">
               <input type="checkbox" bind:checked={hideBrokenServers} />
-              <span>Скрыть нерабочие{#if hiddenServersCount > 0} ({hiddenServersCount}){/if}</span>
+              <span>{$t('servers.hideBroken')}{#if hiddenServersCount > 0} ({hiddenServersCount}){/if}</span>
             </label>
-            <button class="btn-action secondary" disabled={isSyncingCatalog || isScanning} on:click={handleSyncCatalog} title="Обновить пул серверов из онлайн-каталога dns.quic.best">
+            <button class="btn-action secondary" disabled={isSyncingCatalog || isScanning} on:click={handleSyncCatalog} title={$t('servers.syncCatalogTip')}>
               {#if isSyncingCatalog}
                 <span class="mini-spinner"></span>
-                <span>Обновление...</span>
+                <span>{$t('servers.syncing')}</span>
               {:else}
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
                   <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
                   <polyline points="7 10 12 15 17 10"></polyline>
                   <line x1="12" y1="15" x2="12" y2="3"></line>
                 </svg>
-                <span>Обновить из сети</span>
+                <span>{$t('servers.syncFromNetwork')}</span>
               {/if}
             </button>
             <button
               class="btn-primary"
               disabled={isScanning || isApplying || selectedServerTargets.length === 0}
               on:click={handleTestAll}
-              title={selectedServerTargets.length === 0 ? 'Выберите хотя бы один сервис для замера' : 'Замерить пинг по выбранным сервисам'}
+              title={selectedServerTargets.length === 0 ? $t('servers.testAllSelectTip') : $t('servers.testAllTip')}
             >
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" class:rotating={isScanning}>
                 <polyline points="23 4 23 10 17 10"></polyline>
                 <polyline points="1 20 1 14 7 14"></polyline>
                 <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
               </svg>
-              <span>{isScanning ? 'Замер пинга...' : 'Замерить пинг всех'}</span>
+              <span>{isScanning ? $t('servers.testingPing') : $t('servers.testAllPing')}</span>
             </button>
             {#if isScanning}
               <button class="btn-action danger" disabled={isCancelling} on:click={handleCancelProbe}>
-                <span>{isCancelling ? 'Отмена...' : 'Отменить'}</span>
+                <span>{isCancelling ? $t('common.cancelling') : $t('common.cancel')}</span>
               </button>
             {/if}
           </div>
@@ -1465,7 +1486,7 @@
 
         <!-- Target Filter Chips -->
         <div class="target-filter-bar">
-          <span class="filter-bar-label">Сервисы для теста:</span>
+          <span class="filter-bar-label">{$t('servers.testTargetsLabel')}</span>
           <div class="target-chips">
             {#each ALL_SERVICES as s}
               <button
@@ -1485,9 +1506,9 @@
                 class="target-chip reset"
                 disabled={isScanning}
                 on:click={selectAllServerTestTargets}
-                title="Выбрать все сервисы"
+                title={$t('servers.selectAllTargetsTip')}
               >
-                Все
+                {$t('common.all')}
               </button>
             {/if}
           </div>
@@ -1500,7 +1521,7 @@
                 {#if probeProgress.total > 0}
                   {probeProgress.done} / {probeProgress.total}{#if probeProgress.current_name} — {probeProgress.current_name}{/if}
                 {:else}
-                  Инициализация замера...
+                  {$t('servers.initProbe')}
                 {/if}
               </span>
               {#if probeProgress.total > 0}
@@ -1520,7 +1541,7 @@
         <div class="provider-list">
           {#each filteredProviders as prov}
             <div class="provider-row" class:is-disabled={!prov.enabled}>
-              <label class="custom-checkbox provider-enable-cb" title={prov.enabled ? 'Отключить сервер' : 'Включить сервер'}>
+              <label class="custom-checkbox provider-enable-cb" title={prov.enabled ? $t('servers.disableServerTip') : $t('servers.enableServerTip')}>
                 <input
                   type="checkbox"
                   checked={prov.enabled}
@@ -1535,10 +1556,10 @@
                   <span class="provider-name">{prov.name}</span>
                   <span class="tag-kind">{prov.kind.toUpperCase()}</span>
                   {#if prov.is_custom}
-                    <span class="tag-custom">Свой</span>
+                    <span class="tag-custom">{$t('servers.customBadge')}</span>
                   {/if}
                   {#if !prov.enabled}
-                    <span class="tag-disabled">Отключен</span>
+                    <span class="tag-disabled">{$t('servers.disabledBadge')}</span>
                   {/if}
 
                   <!-- Coverage Badge -->
@@ -1549,7 +1570,7 @@
                       class:partial={serverStats[prov.id].workingCount > 0 && serverStats[prov.id].workingCount < activeServerServices.length}
                       class:none={serverStats[prov.id].workingCount === 0}
                     >
-                      {serverStats[prov.id].workingCount}/{activeServerServices.length} сервисов
+                      {$t('servers.coverage', { working: serverStats[prov.id].workingCount, total: activeServerServices.length })}
                     </span>
                   {/if}
                 </div>
@@ -1565,7 +1586,7 @@
                         class:ok={probeMatrix[`${prov.id}:${s.id}`]?.is_clean}
                         class:fail={probeMatrix[`${prov.id}:${s.id}`] && !probeMatrix[`${prov.id}:${s.id}`]?.is_clean}
                         class:pending={probingProviders.has(prov.id)}
-                        title={`${s.name}: ${probeMatrix[`${prov.id}:${s.id}`]?.reason || (probingProviders.has(prov.id) ? 'Замер...' : 'Не проверен')}`}
+                        title={`${s.name}: ${probeMatrix[`${prov.id}:${s.id}`]?.reason ? translateBackendMessage(probeMatrix[`${prov.id}:${s.id}`].reason, $lang) : (probingProviders.has(prov.id) ? $t('servers.probingEllipsis') : $t('common.notTested'))}`}
                       >
                         {s.id.slice(0, 3).toUpperCase()}:
                         {#if probingProviders.has(prov.id)}
@@ -1587,10 +1608,10 @@
                 {#if probingProviders.has(prov.id)}
                   <div class="badge-probing">
                     <span class="mini-spinner"></span>
-                    <span>Пинг...</span>
+                    <span>{$t('servers.pingEllipsis')}</span>
                   </div>
                 {:else if serverStats[prov.id] && serverStats[prov.id].workingCount > 0}
-                  <div class="latency-container" title={`Средний пинг рабочих сервисов: ${serverStats[prov.id].avgLat} ms (мин: ${serverStats[prov.id].minLat} ms)`}>
+                  <div class="latency-container" title={$t('servers.avgLatencyTip', { avg: serverStats[prov.id].avgLat, min: serverStats[prov.id].minLat })}>
                     <span
                       class="latency-badge"
                       class:fast={serverStats[prov.id].workingCount >= Math.min(3, activeServerServices.length) && serverStats[prov.id].avgLat < 100}
@@ -1602,7 +1623,7 @@
                   </div>
                 {:else if serverStats[prov.id] && serverStats[prov.id].tested && serverStats[prov.id].workingCount === 0}
                   <span class="latency-badge bad" title={serverStats[prov.id].reason}>
-                    Недоступен
+                    {$t('common.unavailable')}
                   </span>
                 {/if}
 
@@ -1610,16 +1631,16 @@
                   class="btn-apply-all"
                   disabled={isApplying || isScanning || !prov.enabled}
                   on:click={() => handleApplyProviderToAll(prov.id)}
-                  title="Назначить этот сервер для всех активных сервисов и записать hosts"
+                  title={$t('servers.applyToAllTip')}
                 >
                   <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
                     <polyline points="20 6 9 17 4 12"></polyline>
                   </svg>
-                  <span>Применить ко всем</span>
+                  <span>{$t('servers.applyToAll')}</span>
                 </button>
 
                 <!-- Copy Endpoint Button -->
-                <button class="btn-icon" on:click={() => copyProviderEndpoint(prov)} title="Скопировать DoH / IP адрес сервера">
+                <button class="btn-icon" on:click={() => copyProviderEndpoint(prov)} title={$t('servers.copyEndpointTip')}>
                   <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
                     <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
                     <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
@@ -1627,7 +1648,7 @@
                 </button>
 
                 <!-- Edit Server Button -->
-                <button class="btn-icon" on:click={() => openEditModal(prov)} title="Редактировать сервер">
+                <button class="btn-icon" on:click={() => openEditModal(prov)} title={$t('servers.editServerTip')}>
                   <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
                     <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path>
                     <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path>
@@ -1635,7 +1656,7 @@
                 </button>
 
                 <!-- Delete Server Button (available for any provider) -->
-                <button class="btn-del" disabled={isScanning || isApplying} on:click={() => handleRemove(prov.id)} title="Удалить сервер">
+                <button class="btn-del" disabled={isScanning || isApplying} on:click={() => handleRemove(prov.id)} title={$t('servers.deleteServerTip')}>
                   <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
                     <polyline points="3 6 5 6 21 6"></polyline>
                     <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
@@ -1652,27 +1673,49 @@
       <div class="settings-view">
         <div class="view-toolbar">
           <div class="toolbar-info">
-            <h2>Настройки и свои серверы</h2>
-            <p>Управление пользовательскими резолверами и системными параметрами</p>
+            <h2>{$t('settings.title')}</h2>
+            <p>{$t('settings.subtitle')}</p>
           </div>
           <div class="toolbar-controls">
             <button class="btn-action secondary" disabled={isSyncingCatalog || isScanning} on:click={handleSyncCatalog}>
-              <span>Синхронизировать с онлайн-каталогом</span>
+              <span>{$t('settings.syncCatalog')}</span>
             </button>
             <button class="btn-action danger" disabled={isScanning || isApplying} on:click={handleResetProviders}>
-              <span>Сбросить к заводским</span>
+              <span>{$t('settings.resetDefaults')}</span>
             </button>
           </div>
         </div>
 
         <div class="settings-form">
+          <!-- Language Section -->
+          <div class="setting-card setting-row-card">
+            <div class="setting-desc" style="margin-bottom: 0;">
+              <span class="setting-title">{$t('settings.languageTitle')}</span>
+              <span class="setting-sub">{$t('settings.languageSub')}</span>
+            </div>
+            <div class="lang-switcher lang-switcher-inline" role="group" aria-label={$t('nav.langLabel')}>
+              <button
+                type="button"
+                class="lang-btn"
+                class:active={$lang === 'en'}
+                on:click={() => setLang('en')}
+              >EN</button>
+              <button
+                type="button"
+                class="lang-btn"
+                class:active={$lang === 'ru'}
+                on:click={() => setLang('ru')}
+              >RU</button>
+            </div>
+          </div>
+
           <!-- Autostart & Tray Section -->
           <div class="setting-card setting-row-card">
             <div class="setting-desc" style="margin-bottom: 0;">
-              <span class="setting-title">Автозапуск с системой</span>
-              <span class="setting-sub">Запускать AIRoute при входе в систему в свёрнутом виде (<code>--minimized</code>)</span>
+              <span class="setting-title">{$t('settings.autostartTitle')}</span>
+              <span class="setting-sub">{$t('settings.autostartSubPrefix')}<code>--minimized</code>{$t('settings.autostartSubSuffix')}</span>
             </div>
-            <label class="custom-checkbox" title={autostartEnabled ? 'Отключить автозапуск' : 'Включить автозапуск'}>
+            <label class="custom-checkbox" title={autostartEnabled ? $t('settings.autostartDisableTip') : $t('settings.autostartEnableTip')}>
               <input
                 type="checkbox"
                 checked={autostartEnabled}
@@ -1686,20 +1729,20 @@
           <!-- Add Custom Server Section -->
           <div class="setting-card form-box">
             <div class="setting-desc">
-              <span class="setting-title">Добавить свой DNS шлюз</span>
-              <span class="setting-sub">Поддержка пользовательских DoH (HTTPS) или IP резолверов</span>
+              <span class="setting-title">{$t('settings.addCustomTitle')}</span>
+              <span class="setting-sub">{$t('settings.addCustomSub')}</span>
             </div>
 
             <div class="add-grid">
-              <input type="text" placeholder="Название (напр. Мой Zapret DoH)" bind:value={newName} />
-              <input type="text" placeholder="Адрес (https://.../dns-query или IP)" bind:value={newEndpoint} />
-              <input type="text" placeholder="IP шлюза (опционально)" bind:value={newIP} />
+              <input type="text" placeholder={$t('settings.newNamePlaceholder')} bind:value={newName} />
+              <input type="text" placeholder={$t('settings.newEndpointPlaceholder')} bind:value={newEndpoint} />
+              <input type="text" placeholder={$t('settings.newIpPlaceholder')} bind:value={newIP} />
               <button class="btn-primary" on:click={handleAddCustom}>
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
                   <line x1="12" y1="5" x2="12" y2="19"></line>
                   <line x1="5" y1="12" x2="19" y2="12"></line>
                 </svg>
-                <span>Добавить</span>
+                <span>{$t('common.add')}</span>
               </button>
             </div>
           </div>
@@ -1707,11 +1750,10 @@
           <!-- Architecture Info -->
           <div class="setting-card info-card">
             <div class="setting-desc">
-              <span class="setting-title">О модели работы AIRoute</span>
+              <span class="setting-title">{$t('settings.aboutTitle')}</span>
               <span class="setting-sub">
-                В отличие от традиционных VPN, AIRoute работает по принципу <b>Smart Hosts Patcher</b>.
-                При нажатии «Применить» приложение находит чистые шлюзы и вносит точечные записи в системный файл <code>hosts</code>.
-                После этого приложение не тратит оперативную память и не нагружает процессор (Zero-RAM), а трафик идёт напрямую на максимальной скорости интернет-провайдера.
+                {$t('settings.aboutPart1')} <b>Smart Hosts Patcher</b>.
+                {$t('settings.aboutPart2')} <code>hosts</code> {$t('settings.aboutPart3')}
               </span>
             </div>
           </div>
@@ -1725,8 +1767,8 @@
     <div class="modal-backdrop" on:click|self={closeEditModal} on:keydown={(e) => e.key === 'Escape' && closeEditModal()}>
       <div class="modal-content">
         <div class="modal-header">
-          <span class="modal-title">Редактирование сервера</span>
-          <button class="icon-close" on:click={closeEditModal} aria-label="Закрыть">
+          <span class="modal-title">{$t('modal.editServerTitle')}</span>
+          <button class="icon-close" on:click={closeEditModal} aria-label={$t('common.close')}>
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
               <line x1="18" y1="6" x2="6" y2="18"></line>
               <line x1="6" y1="6" x2="18" y2="18"></line>
@@ -1736,26 +1778,26 @@
 
         <div class="modal-body">
           <div class="form-group">
-            <label class="form-label" for="edit-name">Название сервера:</label>
-            <input id="edit-name" type="text" bind:value={editName} placeholder="Название сервера" />
+            <label class="form-label" for="edit-name">{$t('modal.serverNameLabel')}</label>
+            <input id="edit-name" type="text" bind:value={editName} placeholder={$t('modal.serverNamePlaceholder')} />
           </div>
 
           <div class="form-group">
-            <label class="form-label" for="edit-ep">DoH / DNS эндпоинт:</label>
+            <label class="form-label" for="edit-ep">{$t('modal.endpointLabel')}</label>
             <input id="edit-ep" type="text" bind:value={editEndpoint} placeholder="https://domain.tld/dns-query" />
           </div>
 
           <div class="form-group">
-            <label class="form-label" for="edit-gw">Шлюзы / Прямые IP (через запятую):</label>
+            <label class="form-label" for="edit-gw">{$t('modal.gatewaysLabel')}</label>
             <input id="edit-gw" type="text" bind:value={editGateways} placeholder="5.129.221.64, 5.129.221.79" />
           </div>
 
           <div class="form-row">
             <div class="form-group half">
-              <label class="form-label" for="edit-kind">Протокол:</label>
+              <label class="form-label" for="edit-kind">{$t('modal.protocolLabel')}</label>
               <select id="edit-kind" bind:value={editKind}>
-                <option value="doh">DoH (DNS over HTTPS)</option>
-                <option value="udp">UDP Standard DNS</option>
+                <option value="doh">{$t('modal.protocolDoh')}</option>
+                <option value="udp">{$t('modal.protocolUdp')}</option>
               </select>
             </div>
 
@@ -1763,15 +1805,15 @@
               <label class="custom-checkbox">
                 <input type="checkbox" bind:checked={editEnabled} />
                 <span class="checkmark"></span>
-                <span class="cb-label">Сервер включен</span>
+                <span class="cb-label">{$t('modal.serverEnabled')}</span>
               </label>
             </div>
           </div>
         </div>
 
         <div class="modal-footer">
-          <button class="btn-action secondary" on:click={closeEditModal}>Отмена</button>
-          <button class="btn-action primary" on:click={handleSaveEditedProvider}>Сохранить</button>
+          <button class="btn-action secondary" on:click={closeEditModal}>{$t('common.cancel')}</button>
+          <button class="btn-action primary" on:click={handleSaveEditedProvider}>{$t('common.save')}</button>
         </div>
       </div>
     </div>
@@ -1789,12 +1831,50 @@
 
   /* Header */
   .navbar {
+    position: relative;
     display: flex;
     justify-content: center;
     align-items: center;
     padding: 12px 24px;
     background-color: var(--bg-surface);
     border-bottom: 1px solid var(--border);
+  }
+
+  .lang-switcher {
+    position: absolute;
+    right: 24px;
+    display: flex;
+    gap: 2px;
+    background-color: var(--bg-app);
+    padding: 2px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+  }
+
+  .lang-switcher-inline {
+    position: static;
+    flex-shrink: 0;
+  }
+
+  .lang-btn {
+    color: var(--text-secondary);
+    padding: 4px 9px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    cursor: pointer;
+    background: transparent;
+  }
+
+  .lang-btn:hover {
+    color: var(--text-primary);
+    background-color: var(--bg-surface-hover);
+  }
+
+  .lang-btn.active {
+    color: #fff;
+    background-color: var(--primary);
   }
 
   .nav-links {
