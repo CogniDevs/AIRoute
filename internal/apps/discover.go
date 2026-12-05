@@ -52,21 +52,41 @@ func findAntigravity(env EnvSnapshot) string {
 	if env.GOOS == "windows" {
 		if p := firstExisting(
 			filepath.Join(env.LocalAppData, "Programs", "Antigravity", "Antigravity.exe"),
-			filepath.Join(env.HomeDir, ".gemini", "bin", "agy.exe"),
 		); p != "" {
 			return p
 		}
-		return lookPathInEnv(env.PathEnv, "Antigravity.exe", "agy.exe")
+		return lookPathInEnv(env.PathEnv, "Antigravity.exe")
+	}
+	if env.GOOS == "darwin" {
+		return firstExisting("/Applications/Antigravity.app/Contents/MacOS/Antigravity")
 	}
 	if p := firstExisting(
 		"/usr/bin/antigravity",
 		"/usr/share/antigravity/antigravity",
-		filepath.Join(env.HomeDir, ".local", "bin", "agy"),
-		filepath.Join(env.HomeDir, ".gemini", "bin", "agy"),
 	); p != "" {
 		return p
 	}
-	return lookPathInEnv(env.PathEnv, "antigravity", "agy")
+	return lookPathInEnv(env.PathEnv, "antigravity")
+}
+
+func findAntigravityCLI(env EnvSnapshot) string {
+	if env.GOOS == "windows" {
+		if p := firstExisting(
+			filepath.Join(env.HomeDir, ".gemini", "bin", "agy.exe"),
+			filepath.Join(env.LocalAppData, "Programs", "Antigravity", "bin", "agy.cmd"),
+		); p != "" {
+			return p
+		}
+		return lookPathInEnv(env.PathEnv, "agy.exe", "agy.cmd")
+	}
+	if p := firstExisting(
+		filepath.Join(env.HomeDir, ".local", "bin", "agy"),
+		filepath.Join(env.HomeDir, ".gemini", "bin", "agy"),
+		"/usr/local/bin/agy",
+	); p != "" {
+		return p
+	}
+	return lookPathInEnv(env.PathEnv, "agy")
 }
 
 func findCursor(env EnvSnapshot) string {
@@ -77,6 +97,9 @@ func findCursor(env EnvSnapshot) string {
 			return p
 		}
 		return lookPathInEnv(env.PathEnv, "Cursor.exe", "cursor.exe")
+	}
+	if env.GOOS == "darwin" {
+		return firstExisting("/Applications/Cursor.app/Contents/MacOS/Cursor")
 	}
 	if p := firstExisting(
 		"/usr/bin/cursor",
@@ -261,4 +284,91 @@ codex() {
     HTTP_PROXY=%q HTTPS_PROXY=%q ALL_PROXY=%q WS_PROXY=%q WSS_PROXY=%q NO_PROXY="localhost,127.0.0.1,::1" command codex "$@"
 }
 %s`, codexBlockStart, proxyURL, proxyURL, proxyURL, proxyURL, proxyURL, codexBlockEnd)
+}
+
+func antigravityLauncherPath(env EnvSnapshot) string {
+	if env.GOOS == "windows" {
+		base := env.LocalAppData
+		if base == "" {
+			base = filepath.Join(env.HomeDir, "AppData", "Local")
+		}
+		return filepath.Join(base, "AIRoute", "Antigravity-Proxy.cmd")
+	}
+	return filepath.Join(env.HomeDir, ".local", "bin", "antigravity-proxy")
+}
+
+func configureAntigravityLauncher(env EnvSnapshot, proxyURL string, enable bool) error {
+	launcher := antigravityLauncherPath(env)
+	if !enable {
+		if err := os.Remove(launcher); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	agPath := findAntigravity(env)
+	if agPath == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(launcher), 0755); err != nil {
+		return err
+	}
+	var body string
+	if env.GOOS == "windows" {
+		body = fmt.Sprintf(
+			"@echo off\r\nset \"HTTP_PROXY=%s\"\r\nset \"HTTPS_PROXY=%s\"\r\nset \"ALL_PROXY=%s\"\r\nset \"NO_PROXY=localhost,127.0.0.1,::1\"\r\nstart \"\" \"%s\" %%*\r\n",
+			proxyURL, proxyURL, proxyURL, agPath,
+		)
+		return os.WriteFile(launcher, []byte(body), 0644)
+	}
+	body = fmt.Sprintf(
+		"#!/bin/sh\nexport HTTP_PROXY=%q HTTPS_PROXY=%q ALL_PROXY=%q NO_PROXY=\"localhost,127.0.0.1,::1\"\nexec %q \"$@\"\n",
+		proxyURL, proxyURL, proxyURL, agPath,
+	)
+	return os.WriteFile(launcher, []byte(body), 0755)
+}
+
+const (
+	agyBlockStart = "# BEGIN AIRoute Antigravity CLI"
+	agyBlockEnd   = "# END AIRoute Antigravity CLI"
+)
+
+var agyBlockRe = regexp.MustCompile(`(?ms)\r?\n?` + regexp.QuoteMeta(agyBlockStart) + `\r?\n.*?^` + regexp.QuoteMeta(agyBlockEnd) + `\r?\n?`)
+
+func isAgyHookActive(env EnvSnapshot) bool {
+	for _, file := range terminalProfileFiles(env) {
+		raw, err := os.ReadFile(file)
+		if err == nil && strings.Contains(string(raw), agyBlockStart) {
+			return true
+		}
+	}
+	return false
+}
+
+func configureAgyHook(env EnvSnapshot, proxyURL string, enable bool) error {
+	block := ""
+	if enable {
+		if env.GOOS == "windows" {
+			block = fmt.Sprintf(`%s
+function global:agy {
+    $prev = @{}
+    $vars = @{ HTTP_PROXY = '%s'; HTTPS_PROXY = '%s'; ALL_PROXY = '%s'; NO_PROXY = 'localhost,127.0.0.1,::1' }
+    foreach ($k in $vars.Keys) { $prev[$k] = [Environment]::GetEnvironmentVariable($k, 'Process'); [Environment]::SetEnvironmentVariable($k, $vars[$k], 'Process') }
+    try {
+        $exe = Get-Command agy.exe, agy.cmd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $exe) { throw 'Antigravity CLI (agy) not found.' }
+        & $exe.Source @args
+    } finally {
+        foreach ($k in $prev.Keys) { [Environment]::SetEnvironmentVariable($k, $prev[$k], 'Process') }
+    }
+}
+%s`, agyBlockStart, proxyURL, proxyURL, proxyURL, agyBlockEnd)
+		} else {
+			block = fmt.Sprintf(`%s
+agy() {
+    HTTP_PROXY=%q HTTPS_PROXY=%q ALL_PROXY=%q NO_PROXY="localhost,127.0.0.1,::1" command agy "$@"
+}
+%s`, agyBlockStart, proxyURL, proxyURL, proxyURL, agyBlockEnd)
+		}
+	}
+	return updateMarkedFiles(terminalProfileFiles(env), agyBlockRe, block, enable)
 }

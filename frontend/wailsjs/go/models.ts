@@ -7,6 +7,7 @@ export namespace apps {
 	    installPath: string;
 	    proxyEnabled: boolean;
 	    killSwitchActive: boolean;
+	    running: boolean;
 	    method: string;
 	    note?: string;
 	
@@ -22,8 +23,26 @@ export namespace apps {
 	        this.installPath = source["installPath"];
 	        this.proxyEnabled = source["proxyEnabled"];
 	        this.killSwitchActive = source["killSwitchActive"];
+	        this.running = source["running"];
 	        this.method = source["method"];
 	        this.note = source["note"];
+	    }
+	}
+
+	export class SystemProxyStatus {
+	    pacActive: boolean;
+	    terminalActive: boolean;
+	    pacUrl: string;
+
+	    static createFrom(source: any = {}) {
+	        return new SystemProxyStatus(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.pacActive = source["pacActive"];
+	        this.terminalActive = source["terminalActive"];
+	        this.pacUrl = source["pacUrl"];
 	    }
 	}
 

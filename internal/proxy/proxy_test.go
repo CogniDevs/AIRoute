@@ -457,3 +457,25 @@ func TestStrictProxyOnly_FailClosed(t *testing.T) {
 		t.Fatalf("expected empty plan for passthrough domain, got ip=%q up=%q", ip, up)
 	}
 }
+
+func TestAIOnlyMode_AndPAC(t *testing.T) {
+	srv := NewServer()
+	srv.SetAIDomains([]string{"claude.ai", "googleapis.com"})
+	_ = srv.SetUpstreamProxy("socks5h://127.0.0.1:1080")
+	srv.SetStrictProxyOnly(true)
+	srv.SetAIOnlyMode(true)
+
+	// AI domain must resolve to upstream proxy (fail-closed).
+	if _, up := srv.resolveDialPlan("daily-cloudcode-pa.googleapis.com"); up == "" {
+		t.Fatal("expected AI subdomain to use upstream proxy in AI-only mode")
+	}
+	// Non-AI domain must bypass upstream proxy even in strict mode.
+	if ip, up := srv.resolveDialPlan("example.com"); ip != "" || up != "" {
+		t.Fatalf("expected non-AI domain to go direct in AI-only mode, got ip=%q up=%q", ip, up)
+	}
+
+	pac := BuildPACScript("127.0.0.1:18080", []string{"claude.ai", "googleapis.com"})
+	if !strings.Contains(pac, `PROXY 127.0.0.1:18080`) || !strings.Contains(pac, `claude.ai`) {
+		t.Fatalf("unexpected PAC output:\n%s", pac)
+	}
+}

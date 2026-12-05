@@ -15,6 +15,9 @@
     CheckConflicts,
     ListAIApps,
     ConfigureAIAppProxy,
+    LaunchAIApp,
+    GetSystemProxyStatus,
+    ConfigureSystemWideProxy,
     ToggleAppKillSwitch,
     AddCustomProvider,
     UpdateProvider,
@@ -71,15 +74,17 @@
   });
 
   let upstreamProxyInput = '';
-  let localProxyPort: number = 2080;
+  let localProxyPort: number = 18080;
   let showProxyFormatHelp = false;
   let proxyCardEl: HTMLElement | null = null;
-  let isSavingUpstream = false;
   let isTestingProxy = false;
   let proxyProbeResults: domain.ProbeResult[] = [];
+  let isProxyProbeCollapsed = false;
   let conflicts: diagnostics.ConflictReport | null = null;
   let isCheckingConflicts = false;
   let aiApps: apps.AppStatus[] = [];
+  let systemProxyStatus: apps.SystemProxyStatus = { pacActive: false, terminalActive: false, pacUrl: '' };
+  let isTogglingSystemProxy = false;
   let busyAppId: string = '';
 
   let providers: domain.Provider[] = [];
@@ -95,7 +100,6 @@
   let isScanning: boolean = false;
   let isApplying: boolean = false;
   let isCancelling: boolean = false;
-  let isTogglingProxy: boolean = false;
   let isSyncingCatalog: boolean = false;
   let autostartEnabled: boolean = false;
   let isTogglingAutostart: boolean = false;
@@ -416,6 +420,7 @@
       if (st) {
         status = st;
       }
+      refreshAIApps();
     });
 
     try {
@@ -682,44 +687,8 @@
     }
   }
 
-  async function handleToggleProxy() {
-    const port = Number(localProxyPort);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      errorMessage = $t('notices.invalidProxyPort');
-      return;
-    }
-    isTogglingProxy = true;
-    errorMessage = '';
-    try {
-      const next = !status.proxy_running;
-      status = await ToggleProxy(next, port);
-    } catch (err: any) {
-      errorMessage = String(err);
-    } finally {
-      isTogglingProxy = false;
-    }
-  }
-
-  async function handleSaveUpstreamProxy() {
-    isSavingUpstream = true;
-    errorMessage = '';
-    try {
-      status = await SetUpstreamProxy(upstreamProxyInput.trim());
-      upstreamProxyInput = status.upstream_proxy || '';
-      if (upstreamProxyInput) {
-        showNotice($t('notices.upstreamSaved'), 3000);
-      } else {
-        showNotice($t('notices.upstreamDisabled'), 3000);
-      }
-    } catch (err: any) {
-      errorMessage = String(err);
-    } finally {
-      isSavingUpstream = false;
-    }
-  }
-
   function copyProxyEnv() {
-    const addr = status.proxy_addr || `127.0.0.1:${localProxyPort || 2080}`;
+    const addr = status.proxy_addr || `127.0.0.1:${localProxyPort || 18080}`;
     navigator.clipboard.writeText(`http://${addr}`);
     showNotice($t('notices.proxyAddrCopied', { addr }), 3000);
   }
@@ -745,10 +714,25 @@
 
   async function refreshAIApps() {
     try {
-      aiApps = await ListAIApps();
+      const [appsList, sysStatus] = await Promise.all([ListAIApps(), GetSystemProxyStatus()]);
+      aiApps = appsList;
+      systemProxyStatus = sysStatus;
     } catch (err: any) {
       errorMessage = String(err);
     }
+  }
+
+  async function ensureProxyGatewayRunning(): Promise<boolean> {
+    if (status.proxy_running) return true;
+    const port = Number(localProxyPort);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      errorMessage = $t('notices.invalidProxyPort');
+      return false;
+    }
+    status = await SetUpstreamProxy(upstreamProxyInput.trim());
+    upstreamProxyInput = status.upstream_proxy || '';
+    status = await ToggleProxy(true, port);
+    return status.proxy_running;
   }
 
   async function handleTestUpstreamProxy() {
@@ -758,6 +742,7 @@
       const target = upstreamProxyInput.trim() || status.upstream_proxy || '';
       const enabled = getEnabledTargets();
       proxyProbeResults = await TestUpstreamProxy(target, enabled);
+      isProxyProbeCollapsed = false;
       showNotice($t('notices.proxyProbeDone'), 3000);
     } catch (err: any) {
       errorMessage = String(err);
@@ -770,13 +755,63 @@
     busyAppId = appItem.id;
     errorMessage = '';
     try {
-      aiApps = await ConfigureAIAppProxy(appItem.id, !appItem.proxyEnabled);
+      const enable = !appItem.proxyEnabled;
+      if (enable) {
+        const ok = await ensureProxyGatewayRunning();
+        if (!ok) return;
+      }
+      aiApps = await ConfigureAIAppProxy(appItem.id, enable);
+      if (
+        !enable &&
+        status.proxy_running &&
+        !systemProxyStatus.pacActive &&
+        !systemProxyStatus.terminalActive &&
+        !aiApps.some((item) => item.installed && item.proxyEnabled)
+      ) {
+        const port = Number(localProxyPort) || 18080;
+        status = await ToggleProxy(false, port);
+      }
       showNotice(
-        !appItem.proxyEnabled
+        enable
           ? $t('notices.appProxyEnabled', { name: appItem.name })
           : $t('notices.appProxyDisabled', { name: appItem.name }),
         3000
       );
+    } catch (err: any) {
+      errorMessage = String(err);
+    } finally {
+      busyAppId = '';
+    }
+  }
+
+  async function handleToggleSystemWideProxy() {
+    isTogglingSystemProxy = true;
+    errorMessage = '';
+    try {
+      const enable = !(systemProxyStatus.pacActive || systemProxyStatus.terminalActive);
+      const port = Number(localProxyPort) || 18080;
+      if (enable) {
+        status = await SetUpstreamProxy(upstreamProxyInput.trim());
+        upstreamProxyInput = status.upstream_proxy || '';
+      }
+      systemProxyStatus = await ConfigureSystemWideProxy(enable, port);
+      await Promise.all([refreshState(), refreshAIApps()]);
+      showNotice(enable ? $t('notices.systemProxyEnabled') : $t('notices.systemProxyDisabled'), 3000);
+    } catch (err: any) {
+      errorMessage = String(err);
+    } finally {
+      isTogglingSystemProxy = false;
+    }
+  }
+
+  async function handleLaunchApp(appItem: apps.AppStatus) {
+    busyAppId = appItem.id;
+    errorMessage = '';
+    try {
+      const ok = await ensureProxyGatewayRunning();
+      if (!ok) return;
+      aiApps = await LaunchAIApp(appItem.id);
+      showNotice($t('notices.appLaunched', { name: appItem.name }), 3000);
     } catch (err: any) {
       errorMessage = String(err);
     } finally {
@@ -1218,9 +1253,17 @@
                   class="tag-noroot has-tip"
                   title={$t('proxy.failClosedTip')}
                 >Fail-Closed</span>
-                <span class="muted-inline">
-                  {status.proxy_running ? $t('proxy.gatewayActive', { addr: status.proxy_addr }) : $t('proxy.gatewayStopped')}
-                </span>
+                {#if status.proxy_running}
+                  <button class="btn-copy btn-copy-compact" on:click={copyProxyEnv} title={$t('proxy.copyGatewayTip')}>
+                    <span>{$t('proxy.gatewayActive', { addr: status.proxy_addr || `127.0.0.1:${localProxyPort}` })}</span>
+                    <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+                      <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                    </svg>
+                  </button>
+                {:else}
+                  <span class="muted-inline">{$t('proxy.gatewayStopped')}</span>
+                {/if}
               </div>
 
               <div class="proxy-upstream">
@@ -1256,13 +1299,6 @@
                 </label>
 
                 <button
-                  class="btn-upstream-save"
-                  disabled={isSavingUpstream}
-                  on:click={handleSaveUpstreamProxy}
-                >
-                  {isSavingUpstream ? $t('proxy.saving') : $t('common.apply')}
-                </button>
-                <button
                   class="btn-upstream-test"
                   disabled={isTestingProxy}
                   on:click={handleTestUpstreamProxy}
@@ -1271,36 +1307,6 @@
                   {isTestingProxy ? $t('common.checking') : $t('common.check')}
                 </button>
               </div>
-            </div>
-
-            <div class="proxy-actions">
-              <button
-                class="btn-vpn-power"
-                class:active={status.proxy_running}
-                disabled={isTogglingProxy}
-                on:click={handleToggleProxy}
-                title={status.proxy_running ? $t('proxy.stopGateway') : $t('proxy.startGateway')}
-                aria-label={status.proxy_running ? $t('proxy.stopGateway') : $t('proxy.startGateway')}
-              >
-                {#if isTogglingProxy}
-                  <span class="mini-spinner"></span>
-                {:else}
-                  <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path>
-                    <line x1="12" y1="2" x2="12" y2="12"></line>
-                  </svg>
-                {/if}
-              </button>
-
-              {#if status.proxy_running}
-                <button class="btn-copy btn-copy-compact" on:click={copyProxyEnv} title={$t('proxy.copyGatewayTip')}>
-                  <span>{status.proxy_addr || `127.0.0.1:${localProxyPort}`}</span>
-                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
-                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-                  </svg>
-                </button>
-              {/if}
             </div>
           </div>
 
@@ -1329,25 +1335,38 @@
           <p>
             {$t('proxy.vpnNotePrefix')} <code>AIRoute</code> {$t('proxy.vpnNoteSuffix')}
           </p>
+          <p>{$t('proxy.launchHint')}</p>
         </div>
 
         {#if proxyProbeResults.length > 0}
           <div class="section-card">
             <div class="section-header-row">
-              <h3>{$t('proxy.probeCardTitle')}</h3>
-              <span class="muted-text">{proxyProbeResults[0].provider_name}</span>
+              <div>
+                <h3>{$t('proxy.probeCardTitle')}</h3>
+                <span class="muted-text">
+                  {proxyProbeResults[0].provider_name} · OK: {proxyProbeResults.filter((r) => r.is_clean).length}/{proxyProbeResults.length}
+                </span>
+              </div>
+              <button
+                class="btn-secondary btn-sm"
+                on:click={() => isProxyProbeCollapsed = !isProxyProbeCollapsed}
+              >
+                {isProxyProbeCollapsed ? $t('proxy.expand') : $t('proxy.collapse')}
+              </button>
             </div>
-            <div class="proxy-probe-grid">
-              {#each proxyProbeResults as res}
-                <div class="probe-chip" class:ok={res.is_clean} class:fail={!res.is_clean}>
-                  <div class="probe-chip-top">
-                    <strong>{res.target}</strong>
-                    <span>{res.is_clean ? `${res.latency_ms} ${$t('common.ms')}` : $t('common.error')}</span>
+            {#if !isProxyProbeCollapsed}
+              <div class="proxy-probe-grid">
+                {#each proxyProbeResults as res}
+                  <div class="probe-chip" class:ok={res.is_clean} class:fail={!res.is_clean}>
+                    <div class="probe-chip-top">
+                      <strong>{res.target}</strong>
+                      <span>{res.is_clean ? `${res.latency_ms} ${$t('common.ms')}` : $t('common.error')}</span>
+                    </div>
+                    <div class="probe-chip-reason">{translateBackendMessage(res.reason, $lang)}</div>
                   </div>
-                  <div class="probe-chip-reason">{translateBackendMessage(res.reason, $lang)}</div>
-                </div>
-              {/each}
-            </div>
+                {/each}
+              </div>
+            {/if}
           </div>
         {/if}
 
@@ -1356,12 +1375,42 @@
           <div class="section-header-row">
             <div>
               <h3>{$t('proxy.agentsTitle')}</h3>
-              <p class="muted-text">{$t('proxy.agentsDescPrefix')} <code>127.0.0.1:2080</code> {$t('proxy.agentsDescSuffix')}</p>
+              <p class="muted-text">{$t('proxy.agentsDescPrefix')} <code>{status.proxy_addr || `127.0.0.1:${localProxyPort || 18080}`}</code> {$t('proxy.agentsDescSuffix')}</p>
             </div>
             <button class="btn-secondary btn-sm" on:click={refreshAIApps}>{$t('common.refresh')}</button>
           </div>
 
           <div class="apps-list">
+            <div class="app-row app-row-system">
+              <div class="app-meta">
+                <div class="app-title-line">
+                  <strong>{$t('proxy.systemWideTitle')}</strong>
+                </div>
+                <div class="muted-text">{$t('proxy.systemWideDesc')}</div>
+              </div>
+              <div class="app-controls">
+                <label
+                  class="proxy-switch"
+                  class:disabled={isTogglingSystemProxy}
+                  title={$t('proxy.systemWideDesc')}
+                >
+                  <input
+                    type="checkbox"
+                    checked={systemProxyStatus.pacActive || systemProxyStatus.terminalActive}
+                    disabled={isTogglingSystemProxy}
+                    aria-label={$t('proxy.systemWideTitle')}
+                    on:change={handleToggleSystemWideProxy}
+                  />
+                  <span class="proxy-switch-track">
+                    <span class="proxy-switch-thumb"></span>
+                  </span>
+                  <span class="proxy-switch-label">
+                    {systemProxyStatus.pacActive || systemProxyStatus.terminalActive ? 'ON' : 'OFF'}
+                  </span>
+                </label>
+              </div>
+            </div>
+
             {#each aiApps as appItem}
               <div class="app-row">
                 <div class="app-meta">
@@ -1383,27 +1432,64 @@
                 </div>
 
                 <div class="app-controls">
-                  {#if appItem.id !== 'claude-desktop'}
+                  {#if appItem.id !== 'claude-desktop' && appItem.installed && appItem.proxyEnabled}
                     <button
-                      class="btn-sm"
-                      class:btn-primary={!appItem.proxyEnabled}
-                      class:btn-secondary={appItem.proxyEnabled}
-                      disabled={!appItem.installed || busyAppId === appItem.id}
-                      on:click={() => handleToggleAppProxy(appItem)}
+                      class="btn-app-launch"
+                      disabled={busyAppId === appItem.id}
+                      title={appItem.running ? $t('proxy.relaunchAppTip') : $t('proxy.launchAppTip')}
+                      aria-label={$t('proxy.launchApp')}
+                      on:click={() => handleLaunchApp(appItem)}
                     >
-                      {appItem.proxyEnabled ? $t('proxy.disableProxy') : $t('proxy.enableProxy')}
+                      {#if appItem.running}
+                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+                          <polyline points="21 3 21 9 15 9"></polyline>
+                        </svg>
+                      {:else}
+                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+                          <polyline points="15 3 21 3 21 9"></polyline>
+                          <line x1="10" y1="14" x2="21" y2="3"></line>
+                        </svg>
+                      {/if}
                     </button>
                   {/if}
-                  <button
-                    class="btn-sm"
-                    class:btn-danger={appItem.killSwitchActive}
-                    class:btn-secondary={!appItem.killSwitchActive}
-                    disabled={!appItem.installed || busyAppId === appItem.id}
+                  {#if appItem.id !== 'claude-desktop'}
+                    <label
+                      class="proxy-switch"
+                      class:disabled={!appItem.installed || busyAppId === appItem.id}
+                      title={appItem.proxyEnabled ? $t('proxy.disableProxy') : $t('proxy.enableProxy')}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={appItem.proxyEnabled}
+                        disabled={!appItem.installed || busyAppId === appItem.id}
+                        aria-label={appItem.proxyEnabled ? $t('proxy.disableProxy') : $t('proxy.enableProxy')}
+                        on:change={() => handleToggleAppProxy(appItem)}
+                      />
+                      <span class="proxy-switch-track">
+                        <span class="proxy-switch-thumb"></span>
+                      </span>
+                      <span class="proxy-switch-label">{appItem.proxyEnabled ? 'ON' : 'OFF'}</span>
+                    </label>
+                  {/if}
+                  <label
+                    class="proxy-switch proxy-switch-danger"
+                    class:disabled={!appItem.installed || busyAppId === appItem.id}
                     title={$t('proxy.killSwitchTip')}
-                    on:click={() => handleToggleAppKillSwitch(appItem)}
                   >
-                    {appItem.killSwitchActive ? $t('proxy.killSwitchOn') : $t('proxy.killSwitchOff')}
-                  </button>
+                    <input
+                      type="checkbox"
+                      checked={appItem.killSwitchActive}
+                      disabled={!appItem.installed || busyAppId === appItem.id}
+                      aria-label={$t('proxy.killSwitchOff')}
+                      on:change={() => handleToggleAppKillSwitch(appItem)}
+                    />
+                    <span class="proxy-switch-track">
+                      <span class="proxy-switch-thumb"></span>
+                    </span>
+                    <span class="proxy-switch-label">{$t('proxy.killSwitchOff')}</span>
+                  </label>
                 </div>
               </div>
             {/each}
@@ -2374,26 +2460,6 @@
     border-color: var(--primary);
   }
 
-  .btn-upstream-save {
-    background-color: var(--bg-card);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 6px 12px;
-    color: var(--text-primary);
-    font-size: 12px;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-
-  .btn-upstream-save:hover:not(:disabled) {
-    border-color: var(--primary);
-  }
-
-  .btn-upstream-save:disabled {
-    opacity: 0.6;
-    cursor: default;
-  }
-
   .proxy-actions {
     display: flex;
     align-items: center;
@@ -3012,38 +3078,6 @@
     opacity: 0.6;
   }
 
-  .btn-vpn-power {
-    width: 52px;
-    height: 52px;
-    border-radius: 999px;
-    border: 2px solid var(--border);
-    background: rgba(255, 255, 255, 0.04);
-    color: var(--text-secondary);
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    transition: all 0.18s ease;
-  }
-
-  .btn-vpn-power:hover:not(:disabled) {
-    border-color: #60a5fa;
-    color: #93c5fd;
-    background: rgba(59, 130, 246, 0.12);
-  }
-
-  .btn-vpn-power.active {
-    border-color: #10b981;
-    color: #34d399;
-    background: rgba(16, 185, 129, 0.16);
-    box-shadow: 0 0 14px rgba(16, 185, 129, 0.25);
-  }
-
-  .btn-vpn-power:disabled {
-    opacity: 0.6;
-    cursor: not-allowed;
-  }
-
   .btn-copy-compact {
     font-size: 11px;
     padding: 4px 8px;
@@ -3194,6 +3228,11 @@
     background: rgba(255, 255, 255, 0.02);
   }
 
+  .app-row-system {
+    border-color: rgba(59, 130, 246, 0.35);
+    background: rgba(59, 130, 246, 0.06);
+  }
+
   .app-title-line {
     display: flex;
     align-items: center;
@@ -3210,8 +3249,109 @@
 
   .app-controls {
     display: flex;
-    gap: 8px;
+    align-items: center;
+    gap: 10px;
     flex-shrink: 0;
+  }
+
+  .btn-app-launch {
+    width: 30px;
+    height: 30px;
+    border-radius: 999px;
+    border: 1.5px solid var(--border);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-secondary);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: all 0.16s ease;
+  }
+
+  .btn-app-launch:hover:not(:disabled) {
+    border-color: #60a5fa;
+    color: #93c5fd;
+    background: rgba(59, 130, 246, 0.12);
+  }
+
+  .btn-app-launch:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .proxy-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .proxy-switch.disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .proxy-switch input {
+    position: absolute;
+    opacity: 0;
+    width: 0;
+    height: 0;
+  }
+
+  .proxy-switch-track {
+    position: relative;
+    width: 38px;
+    height: 22px;
+    border-radius: 999px;
+    background-color: var(--bg-card);
+    border: 1px solid var(--border);
+    transition: background-color 0.2s, border-color 0.2s;
+  }
+
+  .proxy-switch-thumb {
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background-color: var(--text-muted);
+    transition: transform 0.2s, background-color 0.2s;
+  }
+
+  .proxy-switch input:checked + .proxy-switch-track {
+    background-color: var(--success-bg);
+    border-color: var(--success);
+  }
+
+  .proxy-switch input:checked + .proxy-switch-track .proxy-switch-thumb {
+    transform: translateX(16px);
+    background-color: var(--success);
+  }
+
+  .proxy-switch-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    min-width: 24px;
+  }
+
+  .proxy-switch input:checked ~ .proxy-switch-label {
+    color: var(--success);
+  }
+
+  .proxy-switch-danger input:checked + .proxy-switch-track {
+    background-color: rgba(239, 68, 68, 0.18);
+    border-color: #ef4444;
+  }
+
+  .proxy-switch-danger input:checked + .proxy-switch-track .proxy-switch-thumb {
+    background-color: #ef4444;
+  }
+
+  .proxy-switch-danger input:checked ~ .proxy-switch-label {
+    color: #ef4444;
   }
 
   .badge {

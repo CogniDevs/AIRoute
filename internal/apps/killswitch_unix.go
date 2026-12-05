@@ -2,7 +2,14 @@
 
 package apps
 
-import "fmt"
+import (
+	"fmt"
+	"os/exec"
+)
+
+func hiddenCmd(name string, args ...string) *exec.Cmd {
+	return exec.Command(name, args...)
+}
 
 func isKillSwitchActive(_ AppID) bool {
 	return false

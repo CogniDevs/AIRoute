@@ -128,6 +128,9 @@ func (a *App) startup(ctx context.Context) {
 	a.pendingShow = false
 	a.ctxMu.Unlock()
 	a.providersMgr.StartAutoRefresh(ctx, providers.DefaultRefreshInterval)
+	if !a.proxyServer.IsRunning() {
+		apps.CleanupStaleProxies(a.appsEnv(), []string{"127.0.0.1:18080", "127.0.0.1:2080"})
+	}
 	a.syncTrayProxyStatus()
 	if show {
 		go a.ShowWindow()
@@ -150,7 +153,24 @@ func (a *App) shutdown(ctx context.Context) {
 	if a.trayMgr != nil {
 		a.trayMgr.Stop()
 	}
+	a.disableAllAppProxies()
 	_ = a.proxyServer.Stop()
+}
+
+func (a *App) disableAllAppProxies() {
+	env := a.appsEnv()
+	for _, appStatus := range apps.Discover(env) {
+		if appStatus.Installed && appStatus.ProxyEnabled {
+			_ = apps.ConfigureProxy(env, appStatus.ID, false)
+		}
+	}
+	if apps.IsSystemPACActive(env, "") {
+		_ = apps.ConfigureSystemPAC(env, "", false)
+	}
+	if apps.IsTerminalProxyActive(env) {
+		_ = apps.ConfigureTerminalProxy(env, "", false)
+	}
+	a.proxyServer.SetAIOnlyMode(false)
 }
 
 func (a *App) emitEvent(eventName string, optionalData ...interface{}) {
@@ -848,17 +868,34 @@ func (a *App) TestUpstreamProxy(proxyURL string, targets []domain.ServiceTarget)
 		proxyLabel,
 		targets,
 	)
+
+	// Subtract repeated SOCKS5 greeting+auth RTTs (2 * tcpMs) so per-service latency
+	// reflects a single proxy hop + target connect rather than multi-step handshake overhead.
+	if strings.HasPrefix(strings.ToLower(normalized), "socks5") {
+		if tcpMs, err := proxy.MeasureUpstreamTCP(ctx, normalized); err == nil && tcpMs > 0 {
+			for i := range results {
+				if results[i].IsClean && results[i].LatencyMs > tcpMs {
+					adj := results[i].LatencyMs - 2*tcpMs
+					if adj < tcpMs {
+						adj = tcpMs
+					}
+					results[i].LatencyMs = adj
+				}
+			}
+		}
+	}
 	return results, nil
 }
 
 // ToggleProxy enables or disables embedded local HTTP CONNECT proxy.
 func (a *App) ToggleProxy(enable bool, port int) (domain.RouteState, error) {
 	if port <= 0 {
-		port = 2080
+		port = 18080
 	}
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 
 	if !enable {
+		a.disableAllAppProxies()
 		if err := a.proxyServer.Stop(); err != nil {
 			a.syncTrayProxyStatus()
 			return a.GetStatus(), fmt.Errorf("ошибка остановки прокси: %w", err)
@@ -873,6 +910,13 @@ func (a *App) ToggleProxy(enable bool, port int) (domain.RouteState, error) {
 	if err := a.proxyServer.Start(addr); err != nil {
 		a.syncTrayProxyStatus()
 		return a.GetStatus(), fmt.Errorf("ошибка запуска прокси на %s: %w", addr, err)
+	}
+
+	env := a.appsEnv()
+	for _, appStatus := range apps.Discover(env) {
+		if appStatus.Installed && appStatus.ProxyEnabled {
+			_ = apps.ConfigureProxy(env, appStatus.ID, true)
+		}
 	}
 
 	a.syncTrayProxyStatus()
@@ -990,7 +1034,7 @@ func (a *App) probeOnDemandCtx(ctx context.Context, target domain.ServiceTarget,
 func (a *App) CheckConflicts() diagnostics.ConflictReport {
 	proxyAddr := a.proxyServer.GetAddr()
 	if proxyAddr == "" {
-		proxyAddr = "127.0.0.1:2080"
+		proxyAddr = "127.0.0.1:18080"
 	}
 	return diagnostics.Check(diagnostics.Options{
 		HostsPath:    a.hostsMgr.GetHostsPath(),
@@ -1003,7 +1047,7 @@ func (a *App) CheckConflicts() diagnostics.ConflictReport {
 func (a *App) appsEnv() apps.EnvSnapshot {
 	addr := a.proxyServer.GetAddr()
 	if addr == "" {
-		addr = "127.0.0.1:2080"
+		addr = "127.0.0.1:18080"
 	}
 	return apps.CurrentEnv(addr)
 }
@@ -1020,6 +1064,62 @@ func (a *App) ConfigureAIAppProxy(id apps.AppID, enable bool) ([]apps.AppStatus,
 		return apps.Discover(env), err
 	}
 	return apps.Discover(env), nil
+}
+
+// LaunchAIApp launches an installed AI app with local AIRoute proxy environment variables.
+func (a *App) LaunchAIApp(id apps.AppID) ([]apps.AppStatus, error) {
+	if !a.proxyServer.IsRunning() {
+		return a.ListAIApps(), fmt.Errorf("сначала запустите локальный шлюз AIRoute")
+	}
+	env := a.appsEnv()
+	if err := apps.LaunchWithProxy(env, id); err != nil {
+		return apps.Discover(env), err
+	}
+	return apps.Discover(env), nil
+}
+
+// GetSystemProxyStatus returns whether global AI-only PAC and terminal shell proxy hooks are active.
+func (a *App) GetSystemProxyStatus() apps.SystemProxyStatus {
+	return apps.GetSystemProxyStatus(a.appsEnv())
+}
+
+// ConfigureSystemWideProxy toggles AI-only system PAC (browsers/IDE) and terminal shell proxy exports together.
+func (a *App) ConfigureSystemWideProxy(enable bool, port int) (apps.SystemProxyStatus, error) {
+	if enable {
+		if !a.proxyServer.IsRunning() {
+			if _, err := a.ToggleProxy(true, port); err != nil {
+				return a.GetSystemProxyStatus(), err
+			}
+		}
+		a.proxyServer.SetAIOnlyMode(true)
+		env := a.appsEnv()
+		pacURL := "http://" + strings.TrimPrefix(env.ProxyAddr, "http://") + "/proxy.pac"
+		proxyURL := "http://" + strings.TrimPrefix(env.ProxyAddr, "http://")
+		if err := apps.ConfigureSystemPAC(env, pacURL, true); err != nil {
+			return a.GetSystemProxyStatus(), err
+		}
+		if err := apps.ConfigureTerminalProxy(env, proxyURL, true); err != nil {
+			return a.GetSystemProxyStatus(), err
+		}
+		return a.GetSystemProxyStatus(), nil
+	}
+
+	env := a.appsEnv()
+	_ = apps.ConfigureSystemPAC(env, "", false)
+	_ = apps.ConfigureTerminalProxy(env, "", false)
+	a.proxyServer.SetAIOnlyMode(false)
+
+	anyAppEnabled := false
+	for _, item := range apps.Discover(env) {
+		if item.Installed && item.ProxyEnabled {
+			anyAppEnabled = true
+			break
+		}
+	}
+	if !anyAppEnabled && a.proxyServer.IsRunning() {
+		_, _ = a.ToggleProxy(false, port)
+	}
+	return a.GetSystemProxyStatus(), nil
 }
 
 // ToggleAppKillSwitch enables or disables outbound firewall protection for an AI app so it cannot leak direct traffic.

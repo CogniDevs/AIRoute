@@ -124,6 +124,8 @@ func (p *Prober) dialHostCtx(ctx context.Context, ip, serverName string) (net.Co
 }
 
 // ProbeProxyTargetsCtx checks all requested AI service targets through dialFn (e.g. an upstream proxy).
+// LatencyMs reflects the proxy tunnel connect latency (dialFn) rather than the full TLS+HTTP payload roundtrip,
+// and concurrency is bounded so a single upstream SOCKS5/HTTP proxy is not saturated by 8 simultaneous handshakes.
 func (p *Prober) ProbeProxyTargetsCtx(ctx context.Context, dialFn DialAddrFunc, proxyLabel string, targets []domain.ServiceTarget) []domain.ProbeResult {
 	if ctx == nil {
 		ctx = context.Background()
@@ -131,18 +133,47 @@ func (p *Prober) ProbeProxyTargetsCtx(ctx context.Context, dialFn DialAddrFunc, 
 	if len(targets) == 0 {
 		targets = domain.AllServiceTargets
 	}
-	proxyProber := &Prober{
-		Timeout:  p.Timeout,
-		DialAddr: dialFn,
-	}
 
 	results := make([]domain.ProbeResult, len(targets))
+	sem := make(chan struct{}, 3)
 	var wg sync.WaitGroup
 	for i, target := range targets {
 		wg.Add(1)
 		go func(idx int, tgt domain.ServiceTarget) {
 			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results[idx] = domain.ProbeResult{
+					Target:       tgt,
+					ProviderID:   "upstream-proxy",
+					ProviderName: proxyLabel,
+					Reason:       ReasonCancelled,
+					LatencyMs:    9999,
+				}
+				return
+			}
+
+			var dialLatencyMs int64 = -1
+			wrappedDial := func(dctx context.Context, addr string) (net.Conn, error) {
+				dStart := time.Now()
+				conn, err := dialFn(dctx, addr)
+				elapsed := time.Since(dStart).Milliseconds()
+				if dialLatencyMs < 0 {
+					dialLatencyMs = elapsed
+				}
+				return conn, err
+			}
+			proxyProber := &Prober{
+				Timeout:  p.Timeout,
+				DialAddr: wrappedDial,
+			}
+
 			res := proxyProber.ProbeTargetIPCtx(ctx, "", tgt)
+			if ctx.Err() == nil && dialLatencyMs >= 0 {
+				res.LatencyMs = dialLatencyMs
+			}
 			res.ProviderID = "upstream-proxy"
 			res.ProviderName = proxyLabel
 			results[idx] = res

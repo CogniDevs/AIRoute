@@ -31,14 +31,19 @@ type Server struct {
 	domainToUpstream map[string]string // domain -> per-route external upstream proxy URL
 	upstreamProxy    string            // global/fallback external upstream proxy URL
 	strictProxyOnly  bool              // fail-closed: never fall back to direct dial when proxy mode is active
+	aiOnlyMode       bool              // route only AI domains via upstream proxy; non-AI domains go direct
+	aiDomains        map[string]bool   // normalized AI domains
+	aiDomainList     []string          // sorted/ordered AI domains for PAC generation
 }
 
 // NewServer creates a new local proxy server instance.
 func NewServer() *Server {
-	return &Server{
+	s := &Server{
 		domainToIP:       make(map[string]string),
 		domainToUpstream: make(map[string]string),
 	}
+	s.SetAIDomains(domain.GetAllDomains())
+	return s
 }
 
 // NormalizeUpstreamProxyInput normalizes user-entered proxy strings into a validated URL.
@@ -143,6 +148,55 @@ func (s *Server) IsStrictProxyOnly() bool {
 	return s.strictProxyOnly
 }
 
+// SetAIOnlyMode enables or disables AI-domain-only routing through the upstream proxy.
+func (s *Server) SetAIOnlyMode(enabled bool) {
+	s.mu.Lock()
+	s.aiOnlyMode = enabled
+	s.mu.Unlock()
+}
+
+// IsAIOnlyMode reports whether AI-domain-only routing is active.
+func (s *Server) IsAIOnlyMode() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.aiOnlyMode
+}
+
+// SetAIDomains sets the list of AI service domains routed through the upstream proxy in AI-only mode.
+func (s *Server) SetAIDomains(domains []string) {
+	set := make(map[string]bool, len(domains))
+	list := make([]string, 0, len(domains))
+	for _, d := range domains {
+		norm := strings.ToLower(strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(d), "."), "."))
+		if norm != "" && !set[norm] {
+			set[norm] = true
+			list = append(list, norm)
+		}
+	}
+	s.mu.Lock()
+	s.aiDomains = set
+	s.aiDomainList = list
+	s.mu.Unlock()
+}
+
+func (s *Server) isAIDomain(host string) bool {
+	key := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if key == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.aiDomains[key] {
+		return true
+	}
+	for d := range s.aiDomains {
+		if strings.HasSuffix(key, "."+d) {
+			return true
+		}
+	}
+	return false
+}
+
 // GetUpstreamProxy returns the configured global/fallback external upstream proxy URL.
 func (s *Server) GetUpstreamProxy() string {
 	s.mu.RLock()
@@ -192,7 +246,7 @@ func (s *Server) GetAddr() string {
 	return s.addr
 }
 
-// Start launches the proxy on the requested address (e.g. "127.0.0.1:2080").
+// Start launches the proxy on the requested address (e.g. "127.0.0.1:18080").
 func (s *Server) Start(addr string) error {
 	s.mu.Lock()
 	if s.running {
@@ -201,7 +255,7 @@ func (s *Server) Start(addr string) error {
 	}
 
 	if addr == "" {
-		addr = "127.0.0.1:2080"
+		addr = "127.0.0.1:18080"
 	}
 
 	ln, err := net.Listen("tcp", addr)
@@ -262,8 +316,12 @@ func (s *Server) resolveDialPlan(host string) (routedIP, upstreamURL string) {
 	routedIP = s.domainToIP[key]
 	fallbackUpstream := s.upstreamProxy
 	strict := s.strictProxyOnly
+	aiOnly := s.aiOnlyMode
 	s.mu.RUnlock()
 
+	if aiOnly && !s.isAIDomain(key) {
+		return "", ""
+	}
 	if routeUpstream != "" {
 		return "", routeUpstream
 	}
@@ -282,7 +340,9 @@ func (s *Server) dialTarget(ctx context.Context, host, port string) (net.Conn, e
 		return DialViaUpstream(ctx, upstreamURL, net.JoinHostPort(host, port))
 	}
 	if s.IsStrictProxyOnly() && !domain.IsPassthroughDomain(host) {
-		return nil, fmt.Errorf("strict proxy mode: upstream proxy is not configured for %s", host)
+		if !s.IsAIOnlyMode() || s.isAIDomain(host) {
+			return nil, fmt.Errorf("strict proxy mode: upstream proxy is not configured for %s", host)
+		}
 	}
 
 	targetAddr := net.JoinHostPort(host, port)
@@ -392,6 +452,34 @@ func DialViaUpstream(ctx context.Context, upstreamURL, targetAddr string) (net.C
 	}
 }
 
+// MeasureUpstreamTCP measures a single TCP handshake round-trip to the upstream proxy server.
+func MeasureUpstreamTCP(ctx context.Context, upstreamURL string) (int64, error) {
+	u, err := ValidateUpstreamProxyURL(upstreamURL)
+	if err != nil || u == nil {
+		return 0, err
+	}
+	scheme := strings.ToLower(u.Scheme)
+	defaultPort := "8080"
+	switch scheme {
+	case "socks5", "socks5h":
+		defaultPort = "1080"
+	case "https":
+		defaultPort = "443"
+	}
+	proxyAddr := proxyHostPort(u, defaultPort)
+	start := time.Now()
+	conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", proxyAddr)
+	if err != nil {
+		return 0, err
+	}
+	_ = conn.Close()
+	ms := time.Since(start).Milliseconds()
+	if ms < 1 {
+		ms = 1
+	}
+	return ms, nil
+}
+
 func proxyHostPort(u *url.URL, defaultPort string) string {
 	if u.Port() != "" {
 		return u.Host
@@ -428,11 +516,52 @@ func (c *bufferedConn) Read(p []byte) (int, error) {
 }
 
 func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && r.URL.Host == "" && r.URL.Path == "/proxy.pac" {
+		s.servePAC(w, r)
+		return
+	}
 	if r.Method == http.MethodConnect {
 		s.handleConnect(w, r)
 	} else {
 		s.handleStandardHTTP(w, r)
 	}
+}
+
+func (s *Server) servePAC(w http.ResponseWriter, r *http.Request) {
+	proxyAddr := s.GetAddr()
+	if proxyAddr == "" && r.Host != "" {
+		proxyAddr = r.Host
+	}
+	if proxyAddr == "" {
+		proxyAddr = "127.0.0.1:18080"
+	}
+	s.mu.RLock()
+	domains := append([]string(nil), s.aiDomainList...)
+	s.mu.RUnlock()
+
+	w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = io.WriteString(w, BuildPACScript(proxyAddr, domains))
+}
+
+// BuildPACScript generates a PAC script routing only AI service domains through proxyAddr.
+func BuildPACScript(proxyAddr string, domains []string) string {
+	var b strings.Builder
+	b.WriteString("function FindProxyForURL(url, host) {\n")
+	b.WriteString("  if (isPlainHostName(host) || shExpMatch(host, \"localhost\") || shExpMatch(host, \"*.local\") || isInNet(dnsResolve(host), \"127.0.0.0\", \"255.0.0.0\") || isInNet(dnsResolve(host), \"10.0.0.0\", \"255.0.0.0\") || isInNet(dnsResolve(host), \"192.168.0.0\", \"255.255.0.0\")) {\n")
+	b.WriteString("    return \"DIRECT\";\n")
+	b.WriteString("  }\n")
+	b.WriteString("  var h = host.toLowerCase();\n")
+	for _, d := range domains {
+		d = strings.ToLower(strings.TrimSpace(d))
+		if d == "" {
+			continue
+		}
+		fmt.Fprintf(&b, "  if (h === %q || dnsDomainIs(h, %q)) return \"PROXY %s\";\n", d, "."+d, proxyAddr)
+	}
+	b.WriteString("  return \"DIRECT\";\n")
+	b.WriteString("}\n")
+	return b.String()
 }
 
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {

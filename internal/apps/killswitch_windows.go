@@ -20,10 +20,14 @@ func ruleNameV6For(id AppID) string {
 	return killSwitchRulePrefix + string(id) + "-v6"
 }
 
-func netshCmd(args ...string) *exec.Cmd {
-	cmd := exec.Command("netsh", args...)
+func hiddenCmd(name string, args ...string) *exec.Cmd {
+	cmd := exec.Command(name, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	return cmd
+}
+
+func netshCmd(args ...string) *exec.Cmd {
+	return hiddenCmd("netsh", args...)
 }
 
 func hasFirewallRule(ruleName string) bool {

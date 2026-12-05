@@ -124,3 +124,26 @@ func TestProbeProxyTargetsCtx_UsesTargetHostnames(t *testing.T) {
 		t.Errorf("expected claude.ai:443 and chatgpt.com:443 to be dialed, got %v", seen)
 	}
 }
+
+func TestProbeProxyTargetsCtx_MeasuresDialLatency(t *testing.T) {
+	p := NewProber(2 * time.Second)
+	dialFn := func(ctx context.Context, addr string) (net.Conn, error) {
+		time.Sleep(25 * time.Millisecond)
+		clientConn, serverConn := net.Pipe()
+		go func() {
+			defer serverConn.Close()
+			// Stall TLS handshake intentionally to ensure LatencyMs reflects dialFn, not slow TLS/HTTP.
+			time.Sleep(150 * time.Millisecond)
+		}()
+		return clientConn, nil
+	}
+
+	targets := []domain.ServiceTarget{domain.TargetGemini}
+	results := p.ProbeProxyTargetsCtx(context.Background(), dialFn, "socks5h://127.0.0.1:1080", targets)
+	if len(results) != 1 {
+		t.Fatalf("expected 1 result, got %d", len(results))
+	}
+	if results[0].LatencyMs < 15 || results[0].LatencyMs >= 130 {
+		t.Errorf("expected LatencyMs to reflect ~25ms dial latency rather than 150ms+ TLS stall, got %dms", results[0].LatencyMs)
+	}
+}

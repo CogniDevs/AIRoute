@@ -50,6 +50,10 @@ export function GetStatus() {
   return window['go']['main']['App']['GetStatus']();
 }
 
+export function LaunchAIApp(arg1) {
+  return window['go']['main']['App']['LaunchAIApp'](arg1);
+}
+
 export function ListAIApps() {
   return window['go']['main']['App']['ListAIApps']();
 }
@@ -72,6 +76,10 @@ export function SetAutostart(arg1) {
 
 export function SetUpstreamProxy(arg1) {
   return window['go']['main']['App']['SetUpstreamProxy'](arg1);
+}
+
+export function ShowWindow() {
+  return window['go']['main']['App']['ShowWindow']();
 }
 
 export function SyncCatalog() {
@@ -108,6 +116,14 @@ export function ToggleRoute(arg1, arg2, arg3) {
 
 export function UpdateProvider(arg1) {
   return window['go']['main']['App']['UpdateProvider'](arg1);
+}
+
+export function GetSystemProxyStatus() {
+  return window['go']['main']['App']['GetSystemProxyStatus']();
+}
+
+export function ConfigureSystemWideProxy(arg1, arg2) {
+  return window['go']['main']['App']['ConfigureSystemWideProxy'](arg1, arg2);
 }
 
 export function VerifyActive() {
