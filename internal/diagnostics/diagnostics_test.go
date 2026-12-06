@@ -1,10 +1,12 @@
 package diagnostics
 
 import (
+	"context"
 	"net"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestCheckEnvProxies(t *testing.T) {
@@ -67,4 +69,11 @@ func TestCheckPortOccupied(t *testing.T) {
 	if item, ok := checkPortOccupied(addr); !ok || item.Code != "proxy_port_busy" {
 		t.Fatalf("expected proxy_port_busy for %s, got ok=%v item=%+v", addr, ok, item)
 	}
+}
+
+func TestStartNetworkWatcher_CancelCleanly(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	StartNetworkWatcher(ctx, func() {})
+	time.Sleep(50 * time.Millisecond)
+	cancel()
 }

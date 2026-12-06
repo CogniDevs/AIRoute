@@ -128,6 +128,9 @@ func (a *App) startup(ctx context.Context) {
 	a.pendingShow = false
 	a.ctxMu.Unlock()
 	a.providersMgr.StartAutoRefresh(ctx, providers.DefaultRefreshInterval)
+	diagnostics.StartNetworkWatcher(ctx, func() {
+		a.emitEvent("diagnostics:changed", a.CheckConflicts())
+	})
 	if !a.proxyServer.IsRunning() {
 		apps.CleanupStaleProxies(a.appsEnv(), []string{"127.0.0.1:18080", "127.0.0.1:2080"})
 	}
@@ -835,6 +838,30 @@ func (a *App) SetUpstreamProxy(proxyURL string) (domain.RouteState, error) {
 	}
 	a.proxyServer.SetStrictProxyOnly(a.proxyServer.GetUpstreamProxy() != "")
 	return a.GetStatus(), nil
+}
+
+// SetUpstreamProxies configures an ordered fallback list of external upstream proxies.
+func (a *App) SetUpstreamProxies(proxyURLs []string) (domain.RouteState, error) {
+	if err := a.proxyServer.SetUpstreamProxies(proxyURLs); err != nil {
+		return a.GetStatus(), fmt.Errorf("некорректный список внешних прокси: %w", err)
+	}
+	a.proxyServer.SetStrictProxyOnly(a.proxyServer.GetUpstreamProxy() != "")
+	return a.GetStatus(), nil
+}
+
+// SetUpstreamStrategy updates the upstream pool selection strategy ("ha", "lha", "dh").
+func (a *App) SetUpstreamStrategy(strategy string) error {
+	return a.proxyServer.SetUpstreamStrategy(strategy)
+}
+
+// GetUpstreamStrategy returns the active upstream pool selection strategy.
+func (a *App) GetUpstreamStrategy() string {
+	return a.proxyServer.GetUpstreamStrategy()
+}
+
+// GetProxyEvents returns up to limit recent proxy routing and failover events.
+func (a *App) GetProxyEvents(limit int) []proxy.ProxyEvent {
+	return a.proxyServer.GetEvents(limit)
 }
 
 // NormalizeProxyURL normalizes shorthand proxy strings (e.g. ip:port:user:pass) into a full proxy URL.

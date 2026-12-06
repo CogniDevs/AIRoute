@@ -169,3 +169,25 @@ func TestIsFilteredGatewayIP_FakeIPAndDPIStubs(t *testing.T) {
 		}
 	}
 }
+
+func TestFilterPassthroughIPs(t *testing.T) {
+	genuine := map[string]bool{"142.250.74.46": true, "172.217.16.142": true}
+
+	// All returned IPs match genuine -> passthrough detected.
+	filtered, allPT := FilterPassthroughIPs([]string{"142.250.74.46"}, genuine)
+	if !allPT || len(filtered) != 0 {
+		t.Fatalf("expected allPassthrough=true and empty filtered, got %v %v", allPT, filtered)
+	}
+
+	// Mixed answer keeps only substituted proxy IP.
+	filtered, allPT = FilterPassthroughIPs([]string{"142.250.74.46", "45.15.184.29"}, genuine)
+	if allPT || len(filtered) != 1 || filtered[0] != "45.15.184.29" {
+		t.Fatalf("expected [45.15.184.29], got %v (allPT=%v)", filtered, allPT)
+	}
+
+	// Empty genuine set (e.g. offline) does not drop candidates.
+	filtered, allPT = FilterPassthroughIPs([]string{"142.250.74.46"}, nil)
+	if allPT || len(filtered) != 1 {
+		t.Fatalf("expected passthrough check skipped when genuine set is empty")
+	}
+}

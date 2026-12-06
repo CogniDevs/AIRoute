@@ -845,6 +845,7 @@ func (p *Prober) ProbeAllProvidersStreamCtx(
 			// 1. Resolve domain for each target via DoH / DNS
 			resolvedMap := make(map[domain.ServiceTarget][]string)
 			var lastErr error
+			checkPassthrough := pr.Endpoint != "" && (pr.Kind == domain.KindDoH || pr.Kind == domain.KindUDP || pr.Kind == domain.KindDoT)
 
 			for _, t := range targets {
 				if ctx.Err() != nil {
@@ -855,6 +856,16 @@ func (p *Prober) ProbeAllProvidersStreamCtx(
 				if err != nil {
 					lastErr = err
 				} else {
+					if checkPassthrough && len(ips) > 0 {
+						if genuineSet, gErr := ResolveGenuineIPs(ctx, testDomain, p.Timeout); gErr == nil && len(genuineSet) > 0 {
+							filtered, allPassthrough := FilterPassthroughIPs(ips, genuineSet)
+							if allPassthrough {
+								lastErr = fmt.Errorf("passthrough: DNS не подменяет %s", testDomain)
+								continue
+							}
+							ips = filtered
+						}
+					}
 					resolvedMap[t] = ips
 				}
 			}

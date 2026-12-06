@@ -28,16 +28,15 @@ export namespace apps {
 	        this.note = source["note"];
 	    }
 	}
-
 	export class SystemProxyStatus {
 	    pacActive: boolean;
 	    terminalActive: boolean;
 	    pacUrl: string;
-
+	
 	    static createFrom(source: any = {}) {
 	        return new SystemProxyStatus(source);
 	    }
-
+	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.pacActive = source["pacActive"];

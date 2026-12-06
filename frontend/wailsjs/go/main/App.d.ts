@@ -19,6 +19,8 @@ export function ClearRoutes():Promise<domain.RouteState>;
 
 export function ConfigureAIAppProxy(arg1:apps.AppID,arg2:boolean):Promise<Array<apps.AppStatus>>;
 
+export function ConfigureSystemWideProxy(arg1:boolean,arg2:number):Promise<apps.SystemProxyStatus>;
+
 export function DiagnoseRoutes():Promise<Array<main.RouteDiagnostic>>;
 
 export function GetAutostart():Promise<boolean>;
@@ -28,6 +30,8 @@ export function GetHostsPath():Promise<string>;
 export function GetProviders():Promise<Array<domain.Provider>>;
 
 export function GetStatus():Promise<domain.RouteState>;
+
+export function GetSystemProxyStatus():Promise<apps.SystemProxyStatus>;
 
 export function LaunchAIApp(arg1:apps.AppID):Promise<Array<apps.AppStatus>>;
 
@@ -62,9 +66,5 @@ export function ToggleProxy(arg1:boolean,arg2:number):Promise<domain.RouteState>
 export function ToggleRoute(arg1:boolean,arg2:domain.ServiceTarget,arg3:string):Promise<domain.RouteState>;
 
 export function UpdateProvider(arg1:domain.Provider):Promise<void>;
-
-export function GetSystemProxyStatus():Promise<apps.SystemProxyStatus>;
-
-export function ConfigureSystemWideProxy(arg1:boolean,arg2:number):Promise<apps.SystemProxyStatus>;
 
 export function VerifyActive():Promise<domain.RouteState>;

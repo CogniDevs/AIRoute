@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"airoute/internal/domain"
@@ -61,6 +62,10 @@ func BuildDNSQuery(domainName string) ([]byte, error) {
 // ParseDNSResponse parses an RFC 1035 / RFC 8484 DNS response payload, extracting IPv4 A records
 // while filtering out direct BigTech / Cloudflare edge IPs and private/unusable addresses.
 func ParseDNSResponse(data []byte) ([]string, error) {
+	return parseDNSResponseRaw(data, true)
+}
+
+func parseDNSResponseRaw(data []byte, filterGateway bool) ([]string, error) {
 	if len(data) < 12 {
 		return nil, fmt.Errorf("dns response too short (%d bytes)", len(data))
 	}
@@ -132,7 +137,7 @@ func ParseDNSResponse(data []byte) ([]string, error) {
 		// A record (type 1) in IN class (1) with 4 bytes IPv4
 		if rtype == 1 && rclass == 1 && rdlen == 4 {
 			ip := net.IPv4(data[pos], data[pos+1], data[pos+2], data[pos+3])
-			if !IsFilteredGatewayIP(ip) {
+			if !filterGateway || !IsFilteredGatewayIP(ip) {
 				ipStr := ip.String()
 				if !seen[ipStr] {
 					seen[ipStr] = true
@@ -362,4 +367,131 @@ func resolveDoH(prov domain.Provider, query []byte, timeout time.Duration) ([]st
 	}
 
 	return ParseDNSResponse(body)
+}
+
+type genuineCacheEntry struct {
+	ips       map[string]bool
+	expiresAt time.Time
+}
+
+var (
+	genuineMu    sync.RWMutex
+	genuineCache = make(map[string]genuineCacheEntry)
+)
+
+// FilterPassthroughIPs removes candidate IPs that match genuine (unsubstituted) DNS answers.
+// When genuineIPs is empty, candidateIPs is returned unchanged.
+func FilterPassthroughIPs(candidateIPs []string, genuineIPs map[string]bool) (substituted []string, allPassthrough bool) {
+	if len(candidateIPs) == 0 || len(genuineIPs) == 0 {
+		return candidateIPs, false
+	}
+	substituted = make([]string, 0, len(candidateIPs))
+	for _, ip := range candidateIPs {
+		trimmed := strings.TrimSpace(ip)
+		if trimmed == "" || genuineIPs[trimmed] {
+			continue
+		}
+		substituted = append(substituted, trimmed)
+	}
+	return substituted, len(substituted) == 0
+}
+
+// ResolveGenuineIPs queries a non-substituting reference DoH resolver (Cloudflare 1.1.1.1)
+// to obtain the genuine public IPs for domainName, caching results for 5 minutes.
+func ResolveGenuineIPs(ctx context.Context, domainName string, timeout time.Duration) (map[string]bool, error) {
+	key := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domainName), "."))
+	if key == "" {
+		return nil, fmt.Errorf("empty domain")
+	}
+
+	now := time.Now()
+	genuineMu.RLock()
+	if entry, ok := genuineCache[key]; ok && now.Before(entry.expiresAt) {
+		genuineMu.RUnlock()
+		return entry.ips, nil
+	}
+	genuineMu.RUnlock()
+
+	query, err := BuildDNSQuery(key)
+	if err != nil {
+		return nil, err
+	}
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+
+	refProv := domain.Provider{
+		ID:          "reference-cloudflare",
+		Kind:        domain.KindDoH,
+		Endpoint:    "https://cloudflare-dns.com/dns-query",
+		FallbackIPs: []string{"1.1.1.1"},
+	}
+
+	ips, err := resolveDoHRaw(ctx, refProv, query, timeout, false)
+	if err != nil {
+		return nil, err
+	}
+
+	set := make(map[string]bool, len(ips))
+	for _, ip := range ips {
+		set[ip] = true
+	}
+
+	genuineMu.Lock()
+	genuineCache[key] = genuineCacheEntry{
+		ips:       set,
+		expiresAt: now.Add(5 * time.Minute),
+	}
+	genuineMu.Unlock()
+	return set, nil
+}
+
+func resolveDoHRaw(ctx context.Context, prov domain.Provider, query []byte, timeout time.Duration, filterGateway bool) ([]string, error) {
+	endpoint := CleanEndpoint(prov.Endpoint)
+	parsedURL, err := url.Parse(endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("invalid doh endpoint url: %w", err)
+	}
+	transport := &http.Transport{
+		Proxy:             nil,
+		TLSClientConfig:   &tls.Config{ServerName: parsedURL.Hostname()},
+		DisableKeepAlives: true,
+	}
+	if len(prov.FallbackIPs) > 0 {
+		transport.DialContext = func(dctx context.Context, network, addr string) (net.Conn, error) {
+			_, port, splitErr := net.SplitHostPort(addr)
+			if splitErr != nil {
+				port = "443"
+			}
+			dialer := &net.Dialer{Timeout: timeout}
+			for _, fip := range prov.FallbackIPs {
+				conn, dialErr := dialer.DialContext(dctx, network, net.JoinHostPort(fip, port))
+				if dialErr == nil {
+					return conn, nil
+				}
+			}
+			return dialer.DialContext(dctx, network, addr)
+		}
+	}
+	client := &http.Client{Transport: transport, Timeout: timeout}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint+"?dns="+base64.RawURLEncoding.EncodeToString(query), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/dns-message")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("reference doh HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	return parseDNSResponseRaw(body, filterGateway)
 }

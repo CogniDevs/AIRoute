@@ -29,11 +29,22 @@ type Server struct {
 	running          bool
 	domainToIP       map[string]string // domain -> routed gateway IP
 	domainToUpstream map[string]string // domain -> per-route external upstream proxy URL
-	upstreamProxy    string            // global/fallback external upstream proxy URL
+	upstreamProxy    string            // primary/legacy global fallback external upstream proxy URL
+	upstreamPool     *UpstreamPool     // multi-upstream failover pool
+	events           *EventRing        // bounded ring buffer of routing/failover events
 	strictProxyOnly  bool              // fail-closed: never fall back to direct dial when proxy mode is active
 	aiOnlyMode       bool              // route only AI domains via upstream proxy; non-AI domains go direct
 	aiDomains        map[string]bool   // normalized AI domains
 	aiDomainList     []string          // sorted/ordered AI domains for PAC generation
+
+	tunnelsMu     sync.Mutex
+	nextTunnelID  uint64
+	activeTunnels map[uint64]activeTunnel
+}
+
+type activeTunnel struct {
+	routeKey string
+	closeFn  func()
 }
 
 // NewServer creates a new local proxy server instance.
@@ -41,6 +52,9 @@ func NewServer() *Server {
 	s := &Server{
 		domainToIP:       make(map[string]string),
 		domainToUpstream: make(map[string]string),
+		upstreamPool:     NewUpstreamPool(),
+		events:           NewEventRing(),
+		activeTunnels:    make(map[uint64]activeTunnel),
 	}
 	s.SetAIDomains(domain.GetAllDomains())
 	return s
@@ -122,15 +136,51 @@ func ValidateUpstreamProxyURL(raw string) (*url.URL, error) {
 }
 
 // SetUpstreamProxy configures the optional global/fallback external upstream proxy URL.
+// Supports a single URL or a comma/newline-separated fallback list.
 func (s *Server) SetUpstreamProxy(raw string) error {
-	normalized, err := NormalizeUpstreamProxyInput(raw, "socks5h")
+	return s.SetUpstreamProxies(SplitProxyList(raw))
+}
+
+// SetUpstreamProxies configures an ordered list of global/fallback external upstream proxies.
+func (s *Server) SetUpstreamProxies(rawList []string) error {
+	normalized, err := s.upstreamPool.Set(rawList)
 	if err != nil {
 		return err
 	}
+	primary := ""
+	if len(normalized) > 0 {
+		primary = normalized[0]
+	}
 	s.mu.Lock()
-	s.upstreamProxy = normalized
+	s.upstreamProxy = primary
 	s.mu.Unlock()
+	s.closeAllTunnels()
+	if s.events != nil {
+		s.events.Add("upstream_updated", "", primary, fmt.Sprintf("%d upstream(s) configured", len(normalized)))
+	}
 	return nil
+}
+
+// SetUpstreamStrategy sets the upstream pool selection strategy ("ha", "lha", "dh").
+func (s *Server) SetUpstreamStrategy(strategy string) error {
+	strat := UpstreamStrategy(strings.ToLower(strings.TrimSpace(strategy)))
+	if !s.upstreamPool.SetStrategy(strat) {
+		return fmt.Errorf("unsupported upstream strategy %q (supported: ha, lha, dh)", strategy)
+	}
+	if s.events != nil {
+		s.events.Add("strategy_changed", "", string(strat), "upstream pool strategy updated")
+	}
+	return nil
+}
+
+// GetUpstreamStrategy returns the active upstream pool selection strategy.
+func (s *Server) GetUpstreamStrategy() string {
+	return string(s.upstreamPool.Strategy())
+}
+
+// GetEvents returns up to limit most recent routing/failover events.
+func (s *Server) GetEvents(limit int) []ProxyEvent {
+	return s.events.List(limit)
 }
 
 // SetStrictProxyOnly toggles fail-closed mode: non-passthrough domains must go through
@@ -204,11 +254,10 @@ func (s *Server) GetUpstreamProxy() string {
 	return s.upstreamProxy
 }
 
-// UpdateRoutes updates the in-memory domain-to-IP and per-route upstream proxy tables.
+// UpdateRoutes updates the in-memory domain-to-IP and per-route upstream proxy tables
+// and closes existing tunnels so clients re-establish connections over the new routes.
 func (s *Server) UpdateRoutes(routes map[domain.ServiceTarget]domain.ServiceRoute) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	s.domainToIP = make(map[string]string)
 	s.domainToUpstream = make(map[string]string)
 	for target, route := range routes {
@@ -229,6 +278,11 @@ func (s *Server) UpdateRoutes(routes map[domain.ServiceTarget]domain.ServiceRout
 				s.domainToUpstream[key] = upstream
 			}
 		}
+	}
+	s.mu.Unlock()
+	s.closeAllTunnels()
+	if s.events != nil {
+		s.events.Add("routes_updated", "", "", "active route table updated")
 	}
 }
 
@@ -334,24 +388,60 @@ func (s *Server) resolveDialPlan(host string) (routedIP, upstreamURL string) {
 	return "", fallbackUpstream
 }
 
-func (s *Server) dialTarget(ctx context.Context, host, port string) (net.Conn, error) {
+func (s *Server) dialTargetWithRoute(ctx context.Context, host, port string) (net.Conn, string, error) {
 	routedIP, upstreamURL := s.resolveDialPlan(host)
+	targetAddr := net.JoinHostPort(host, port)
+
 	if upstreamURL != "" {
-		return DialViaUpstream(ctx, upstreamURL, net.JoinHostPort(host, port))
+		// Per-route upstream takes precedence; if it comes from the global pool, try pool failover.
+		candidates := []string{upstreamURL}
+		if s.upstreamPool != nil && len(s.upstreamPool.URLs()) > 1 && upstreamURL == s.GetUpstreamProxy() {
+			candidates = s.upstreamPool.OrderedCandidates(host)
+		}
+		var lastErr error
+		for _, cand := range candidates {
+			start := time.Now()
+			conn, err := DialViaUpstream(ctx, cand, targetAddr)
+			if err == nil {
+				if s.upstreamPool != nil {
+					s.upstreamPool.RecordSuccess(cand, time.Since(start).Milliseconds())
+				}
+				return conn, "upstream:" + cand, nil
+			}
+			lastErr = err
+			if s.upstreamPool != nil {
+				cooldown := s.upstreamPool.RecordFailure(cand)
+				if cooldown > 0 {
+					s.closeTunnelsByRoute("upstream:" + cand)
+				}
+			}
+			if s.events != nil {
+				s.events.Add("upstream_failover", host, cand, err.Error())
+			}
+		}
+		return nil, "", lastErr
 	}
+
 	if s.IsStrictProxyOnly() && !domain.IsPassthroughDomain(host) {
 		if !s.IsAIOnlyMode() || s.isAIDomain(host) {
-			return nil, fmt.Errorf("strict proxy mode: upstream proxy is not configured for %s", host)
+			return nil, "", fmt.Errorf("strict proxy mode: upstream proxy is not configured for %s", host)
 		}
 	}
 
-	targetAddr := net.JoinHostPort(host, port)
+	routeKey := "direct"
 	if routedIP != "" {
 		targetAddr = net.JoinHostPort(routedIP, port)
+		routeKey = "ip:" + routedIP
 	}
 
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
-	return dialer.DialContext(ctx, "tcp", targetAddr)
+	conn, err := dialer.DialContext(ctx, "tcp", targetAddr)
+	return conn, routeKey, err
+}
+
+func (s *Server) dialTarget(ctx context.Context, host, port string) (net.Conn, error) {
+	conn, _, err := s.dialTargetWithRoute(ctx, host, port)
+	return conn, err
 }
 
 // DialViaUpstream establishes a TCP connection to targetAddr through the given upstream proxy URL.
@@ -564,6 +654,52 @@ func BuildPACScript(proxyAddr string, domains []string) string {
 	return b.String()
 }
 
+func (s *Server) trackTunnel(routeKey string, closeFn func()) uint64 {
+	s.tunnelsMu.Lock()
+	defer s.tunnelsMu.Unlock()
+	if s.activeTunnels == nil {
+		s.activeTunnels = make(map[uint64]activeTunnel)
+	}
+	s.nextTunnelID++
+	id := s.nextTunnelID
+	s.activeTunnels[id] = activeTunnel{routeKey: routeKey, closeFn: closeFn}
+	return id
+}
+
+func (s *Server) untrackTunnel(id uint64) {
+	s.tunnelsMu.Lock()
+	delete(s.activeTunnels, id)
+	s.tunnelsMu.Unlock()
+}
+
+func (s *Server) closeTunnelsByRoute(routeKey string) {
+	s.tunnelsMu.Lock()
+	var toClose []func()
+	for id, t := range s.activeTunnels {
+		if t.routeKey == routeKey {
+			toClose = append(toClose, t.closeFn)
+			delete(s.activeTunnels, id)
+		}
+	}
+	s.tunnelsMu.Unlock()
+	for _, fn := range toClose {
+		fn()
+	}
+}
+
+func (s *Server) closeAllTunnels() {
+	s.tunnelsMu.Lock()
+	var toClose []func()
+	for id, t := range s.activeTunnels {
+		toClose = append(toClose, t.closeFn)
+		delete(s.activeTunnels, id)
+	}
+	s.tunnelsMu.Unlock()
+	for _, fn := range toClose {
+		fn()
+	}
+}
+
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	host, port, err := net.SplitHostPort(r.Host)
 	if err != nil {
@@ -574,7 +710,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
-	targetConn, err := s.dialTarget(ctx, host, port)
+	targetConn, routeKey, err := s.dialTargetWithRoute(ctx, host, port)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("Failed to connect to gateway (%v)", err), http.StatusBadGateway)
 		return
@@ -599,11 +735,6 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// Signal to client that tunnel is ready
 	_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 
-	// Bidirectional tunnel with half-close support so client disconnects do not drop in-flight server data.
-	relayTunnel(clientConn, targetConn)
-}
-
-func relayTunnel(clientConn, targetConn net.Conn) {
 	var closeOnce sync.Once
 	closeBoth := func() {
 		closeOnce.Do(func() {
@@ -611,7 +742,15 @@ func relayTunnel(clientConn, targetConn net.Conn) {
 			_ = targetConn.Close()
 		})
 	}
+	tunnelID := s.trackTunnel(routeKey, closeBoth)
 
+	// Bidirectional tunnel with half-close support so client disconnects do not drop in-flight server data.
+	relayTunnel(clientConn, targetConn, closeBoth, func() {
+		s.untrackTunnel(tunnelID)
+	})
+}
+
+func relayTunnel(clientConn, targetConn net.Conn, closeBoth, onDone func()) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 
@@ -631,6 +770,9 @@ func relayTunnel(clientConn, targetConn net.Conn) {
 	go func() {
 		wg.Wait()
 		closeBoth()
+		if onDone != nil {
+			onDone()
+		}
 	}()
 }
 

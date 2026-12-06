@@ -30,6 +30,10 @@ export function ConfigureAIAppProxy(arg1, arg2) {
   return window['go']['main']['App']['ConfigureAIAppProxy'](arg1, arg2);
 }
 
+export function ConfigureSystemWideProxy(arg1, arg2) {
+  return window['go']['main']['App']['ConfigureSystemWideProxy'](arg1, arg2);
+}
+
 export function DiagnoseRoutes() {
   return window['go']['main']['App']['DiagnoseRoutes']();
 }
@@ -48,6 +52,10 @@ export function GetProviders() {
 
 export function GetStatus() {
   return window['go']['main']['App']['GetStatus']();
+}
+
+export function GetSystemProxyStatus() {
+  return window['go']['main']['App']['GetSystemProxyStatus']();
 }
 
 export function LaunchAIApp(arg1) {
@@ -116,14 +124,6 @@ export function ToggleRoute(arg1, arg2, arg3) {
 
 export function UpdateProvider(arg1) {
   return window['go']['main']['App']['UpdateProvider'](arg1);
-}
-
-export function GetSystemProxyStatus() {
-  return window['go']['main']['App']['GetSystemProxyStatus']();
-}
-
-export function ConfigureSystemWideProxy(arg1, arg2) {
-  return window['go']['main']['App']['ConfigureSystemWideProxy'](arg1, arg2);
 }
 
 export function VerifyActive() {
