@@ -83,7 +83,7 @@ func TestServerClosesStaleTunnelsOnRouteUpdate(t *testing.T) {
 	c1, c2 := net.Pipe()
 	defer c2.Close()
 
-	srv.trackTunnel("ip:1.2.3.4", func() { _ = c1.Close() })
+	srv.trackTunnel("gemini.google.com", "ip:1.2.3.4", func() { _ = c1.Close() })
 	srv.UpdateRoutes(map[domain.ServiceTarget]domain.ServiceRoute{
 		domain.TargetGemini: {Target: domain.TargetGemini, Enabled: true, IP: "5.6.7.8"},
 	})

@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -477,5 +479,68 @@ func TestApp_SetUpstreamProxy(t *testing.T) {
 	}
 	if st.UpstreamProxy != "" {
 		t.Fatalf("expected empty UpstreamProxy after clear, got %q", st.UpstreamProxy)
+	}
+}
+
+func TestApp_SettingsPersistence(t *testing.T) {
+	settingsFile := filepath.Join(t.TempDir(), "settings.json")
+	app1, _, _ := newTestApp(t, newFakeHostsManager())
+	app1.settingsPath = settingsFile
+
+	if err := app1.SetGatewayHost("0.0.0.0"); err != nil {
+		t.Fatalf("SetGatewayHost error: %v", err)
+	}
+	if err := app1.SetLocalProxyPort(19191); err != nil {
+		t.Fatalf("SetLocalProxyPort error: %v", err)
+	}
+	if _, err := app1.SetUpstreamProxies([]string{"socks5h://127.0.0.1:1080", "http://127.0.0.1:8080"}); err != nil {
+		t.Fatalf("SetUpstreamProxies error: %v", err)
+	}
+	if err := app1.SetUpstreamStrategy("lha"); err != nil {
+		t.Fatalf("SetUpstreamStrategy error: %v", err)
+	}
+
+	app2, _, _ := newTestApp(t, newFakeHostsManager())
+	app2.settingsPath = settingsFile
+	app2.loadSettings()
+
+	if got := app2.GetGatewayHost(); got != "0.0.0.0" {
+		t.Fatalf("persisted GatewayHost = %q, want 0.0.0.0", got)
+	}
+	if got := app2.GetLocalProxyPort(); got != 19191 {
+		t.Fatalf("persisted LocalProxyPort = %d, want 19191", got)
+	}
+	if got := app2.GetUpstreamStrategy(); got != "lha" {
+		t.Fatalf("persisted UpstreamStrategy = %q, want lha", got)
+	}
+	proxies := app2.GetUpstreamProxies()
+	if len(proxies) != 2 || proxies[0] != "socks5h://127.0.0.1:1080" || proxies[1] != "http://127.0.0.1:8080" {
+		t.Fatalf("persisted UpstreamProxies = %v", proxies)
+	}
+}
+
+func TestApp_CheckCurrentStatus_HostsAndSystem(t *testing.T) {
+	hm := newFakeHostsManager()
+	hm.routes[domain.TargetGemini] = domain.ServiceRoute{
+		Target:       domain.TargetGemini,
+		Enabled:      true,
+		IP:           "127.0.0.1",
+		ProviderID:   "p1",
+		ProviderName: "TestDNS",
+	}
+	app, _, _ := newTestApp(t, hm)
+	app.prober.DialAddr = func(ctx context.Context, addr string) (net.Conn, error) {
+		return nil, context.DeadlineExceeded
+	}
+
+	results := app.CheckCurrentStatus([]domain.ServiceTarget{domain.TargetGemini, domain.TargetClaude})
+	if len(results) != 2 {
+		t.Fatalf("len(results) = %d, want 2", len(results))
+	}
+	if results[0].Target != domain.TargetGemini || results[0].ProviderID != "p1" || results[0].ProviderName != "TestDNS" {
+		t.Fatalf("unexpected gemini result: %+v", results[0])
+	}
+	if results[1].Target != domain.TargetClaude || results[1].ProviderID != "system" {
+		t.Fatalf("unexpected claude result: %+v", results[1])
 	}
 }

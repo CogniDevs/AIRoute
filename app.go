@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"net"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"airoute/internal/apps"
 	"airoute/internal/autostart"
+	"airoute/internal/config"
 	"airoute/internal/diagnostics"
 	"airoute/internal/domain"
 	"airoute/internal/hosts"
@@ -39,9 +41,12 @@ type App struct {
 	prober       *probe.Prober
 	proxyServer  *proxy.Server
 
-	mu           sync.RWMutex
-	latestProbes []domain.ProbeResult
-	lastFailed   map[domain.ServiceTarget]string
+	mu             sync.RWMutex
+	latestProbes   []domain.ProbeResult
+	lastFailed     map[domain.ServiceTarget]string
+	gatewayHost    string
+	localProxyPort int
+	settingsPath   string
 
 	probeMu     sync.Mutex
 	probeCancel context.CancelFunc
@@ -56,12 +61,55 @@ type App struct {
 
 // NewApp creates a new App application struct.
 func NewApp() *App {
-	return &App{
-		providersMgr: providers.NewManager(),
-		hostsMgr:     hosts.NewManager(),
-		prober:       probe.NewProber(3 * time.Second),
-		proxyServer:  proxy.NewServer(),
+	app := &App{
+		providersMgr:   providers.NewManager(),
+		hostsMgr:       hosts.NewManager(),
+		prober:         probe.NewProber(3 * time.Second),
+		proxyServer:    proxy.NewServer(),
+		gatewayHost:    config.DefaultGatewayHost,
+		localProxyPort: config.DefaultLocalProxyPort,
+		settingsPath:   config.DefaultPath(),
 	}
+	app.loadSettings()
+	return app
+}
+
+func (a *App) loadSettings() {
+	if strings.TrimSpace(a.settingsPath) == "" {
+		return
+	}
+	s, err := config.Load(a.settingsPath)
+	if err != nil {
+		return
+	}
+	a.mu.Lock()
+	a.gatewayHost = s.GatewayHost
+	a.localProxyPort = s.LocalProxyPort
+	a.mu.Unlock()
+
+	if len(s.UpstreamProxies) > 0 {
+		if err := a.proxyServer.SetUpstreamProxies(s.UpstreamProxies); err == nil {
+			a.proxyServer.SetStrictProxyOnly(a.proxyServer.GetUpstreamProxy() != "")
+		}
+	}
+	if s.UpstreamStrategy != "" {
+		_ = a.proxyServer.SetUpstreamStrategy(s.UpstreamStrategy)
+	}
+}
+
+func (a *App) saveSettings() {
+	if strings.TrimSpace(a.settingsPath) == "" {
+		return
+	}
+	a.mu.RLock()
+	s := config.Settings{
+		GatewayHost:      a.gatewayHost,
+		LocalProxyPort:   a.localProxyPort,
+		UpstreamProxies:  a.proxyServer.GetUpstreamProxies(),
+		UpstreamStrategy: a.proxyServer.GetUpstreamStrategy(),
+	}
+	a.mu.RUnlock()
+	_ = config.Save(a.settingsPath, s)
 }
 
 func (a *App) getCtx() context.Context {
@@ -461,6 +509,40 @@ func (a *App) ApplyAutoBest(enabledTargets []domain.ServiceTarget) (domain.Route
 		enabledTargets = domain.AllServiceTargets
 	}
 
+	a.mu.RLock()
+	presentTargets := make(map[domain.ServiceTarget]bool)
+	for _, r := range a.latestProbes {
+		presentTargets[r.Target] = true
+	}
+	a.mu.RUnlock()
+
+	var missingTargets []domain.ServiceTarget
+	for _, target := range enabledTargets {
+		if target == domain.TargetAll {
+			for _, concrete := range domain.AllServiceTargets {
+				if !presentTargets[concrete] {
+					missingTargets = append(missingTargets, concrete)
+				}
+			}
+			continue
+		}
+		if target != "" && !presentTargets[target] {
+			missingTargets = append(missingTargets, target)
+		}
+	}
+
+	if len(missingTargets) > 0 {
+		ctx, cleanup := a.startProbeCtx()
+		_ = a.scanProviders(ctx, a.providersMgr.GetAll(), missingTargets)
+		cancelled := ctx.Err() != nil
+		cleanup()
+		if cancelled {
+			state := a.GetStatus()
+			state.Message = "Подбор отменён"
+			return state, nil
+		}
+	}
+
 	selections := make(map[domain.ServiceTarget]string)
 	for _, t := range enabledTargets {
 		selections[t] = "auto"
@@ -484,38 +566,8 @@ func (a *App) ApplyRoutes(selections map[domain.ServiceTarget]string, enabledTar
 		}
 	}
 
-	// Only scan enabled targets with "auto" selection that are missing from latestProbes.
-	a.mu.RLock()
-	presentTargets := make(map[domain.ServiceTarget]bool)
-	for _, r := range a.latestProbes {
-		presentTargets[r.Target] = true
-	}
-	a.mu.RUnlock()
-
-	var missingTargets []domain.ServiceTarget
-	scannedInThisCall := make(map[domain.ServiceTarget]bool)
-	for _, target := range domain.AllServiceTargets {
-		if !enabledMap[target] {
-			continue
-		}
-		provID := selections[target]
-		if (provID == "" || provID == "auto") && !presentTargets[target] {
-			missingTargets = append(missingTargets, target)
-			scannedInThisCall[target] = true
-		}
-	}
-
 	ctx, cleanup := a.startProbeCtx()
 	defer cleanup()
-
-	if len(missingTargets) > 0 {
-		_ = a.scanProviders(ctx, a.providersMgr.GetAll(), missingTargets)
-		if ctx.Err() != nil {
-			state := a.GetStatus()
-			state.Message = "Подбор отменён"
-			return state, nil
-		}
-	}
 
 	routes := make(map[domain.ServiceTarget]domain.ServiceRoute, len(domain.AllServiceTargets))
 	failedTargets := make(map[domain.ServiceTarget]string)
@@ -535,12 +587,13 @@ func (a *App) ApplyRoutes(selections map[domain.ServiceTarget]string, enabledTar
 		}
 
 		bestIP, provName, resolvedProvID, lat := a.findBestGateway(target, provID)
-		if bestIP == "" && !scannedInThisCall[target] {
-			// Try on-demand scan if not found
+		// Only probe on demand when the user explicitly chose a concrete provider
+		// that hasn't been probed yet; "auto" must never trigger a full scan on Apply.
+		if bestIP == "" && provID != "auto" {
 			bestIP, provName, resolvedProvID, lat = a.probeOnDemandCtx(ctx, target, provID)
 			if ctx.Err() != nil {
 				state := a.GetStatus()
-				state.Message = "Подбор отменён"
+				state.Message = "Применение отменено"
 				return state, nil
 			}
 		}
@@ -837,6 +890,7 @@ func (a *App) SetUpstreamProxy(proxyURL string) (domain.RouteState, error) {
 		return a.GetStatus(), fmt.Errorf("некорректный URL внешнего прокси: %w", err)
 	}
 	a.proxyServer.SetStrictProxyOnly(a.proxyServer.GetUpstreamProxy() != "")
+	a.saveSettings()
 	return a.GetStatus(), nil
 }
 
@@ -846,12 +900,17 @@ func (a *App) SetUpstreamProxies(proxyURLs []string) (domain.RouteState, error) 
 		return a.GetStatus(), fmt.Errorf("некорректный список внешних прокси: %w", err)
 	}
 	a.proxyServer.SetStrictProxyOnly(a.proxyServer.GetUpstreamProxy() != "")
+	a.saveSettings()
 	return a.GetStatus(), nil
 }
 
 // SetUpstreamStrategy updates the upstream pool selection strategy ("ha", "lha", "dh").
 func (a *App) SetUpstreamStrategy(strategy string) error {
-	return a.proxyServer.SetUpstreamStrategy(strategy)
+	if err := a.proxyServer.SetUpstreamStrategy(strategy); err != nil {
+		return err
+	}
+	a.saveSettings()
+	return nil
 }
 
 // GetUpstreamStrategy returns the active upstream pool selection strategy.
@@ -862,6 +921,72 @@ func (a *App) GetUpstreamStrategy() string {
 // GetProxyEvents returns up to limit recent proxy routing and failover events.
 func (a *App) GetProxyEvents(limit int) []proxy.ProxyEvent {
 	return a.proxyServer.GetEvents(limit)
+}
+
+// GetActiveTunnels returns currently open proxy CONNECT tunnels.
+func (a *App) GetActiveTunnels() []proxy.ActiveTunnelInfo {
+	return a.proxyServer.GetActiveTunnels()
+}
+
+// GetUpstreamProxies returns all configured upstream proxy URLs in the pool.
+func (a *App) GetUpstreamProxies() []string {
+	return a.proxyServer.GetUpstreamProxies()
+}
+
+type exportedConfig struct {
+	Version          int               `json:"version"`
+	UpstreamProxies  []string          `json:"upstream_proxies"`
+	UpstreamStrategy string            `json:"upstream_strategy"`
+	CustomProviders  []domain.Provider `json:"custom_providers"`
+}
+
+// ExportConfigJSON exports user upstream proxies, pool strategy, and custom DNS providers as JSON.
+func (a *App) ExportConfigJSON() (string, error) {
+	var custom []domain.Provider
+	for _, p := range a.providersMgr.GetAll() {
+		if p.IsCustom {
+			custom = append(custom, p)
+		}
+	}
+	cfg := exportedConfig{
+		Version:          1,
+		UpstreamProxies:  a.proxyServer.GetUpstreamProxies(),
+		UpstreamStrategy: a.proxyServer.GetUpstreamStrategy(),
+		CustomProviders:  custom,
+	}
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// ImportConfigJSON imports upstream proxies, pool strategy, and custom DNS providers from JSON.
+func (a *App) ImportConfigJSON(raw string) (domain.RouteState, error) {
+	var cfg exportedConfig
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return a.GetStatus(), fmt.Errorf("некорректный JSON конфигурации: %w", err)
+	}
+	if len(cfg.UpstreamProxies) > 0 {
+		if err := a.proxyServer.SetUpstreamProxies(cfg.UpstreamProxies); err != nil {
+			return a.GetStatus(), fmt.Errorf("некорректный список прокси: %w", err)
+		}
+		a.proxyServer.SetStrictProxyOnly(a.proxyServer.GetUpstreamProxy() != "")
+	}
+	if strings.TrimSpace(cfg.UpstreamStrategy) != "" {
+		if err := a.proxyServer.SetUpstreamStrategy(cfg.UpstreamStrategy); err != nil {
+			return a.GetStatus(), err
+		}
+	}
+	for _, p := range cfg.CustomProviders {
+		p.IsCustom = true
+		if err := a.providersMgr.Add(p); err != nil {
+			// Ignore duplicate or update existing custom provider cleanly.
+			_ = a.providersMgr.Update(p)
+		}
+	}
+	a.saveSettings()
+	return a.GetStatus(), nil
 }
 
 // NormalizeProxyURL normalizes shorthand proxy strings (e.g. ip:port:user:pass) into a full proxy URL.
@@ -914,12 +1039,139 @@ func (a *App) TestUpstreamProxy(proxyURL string, targets []domain.ServiceTarget)
 	return results, nil
 }
 
+// SetGatewayHost configures the bind host for the local proxy gateway (defaults to 127.0.0.1).
+func (a *App) SetGatewayHost(host string) error {
+	trimmed := strings.TrimSpace(host)
+	if trimmed == "" {
+		trimmed = "127.0.0.1"
+	}
+	if net.ParseIP(trimmed) == nil && strings.ContainsAny(trimmed, " :/\t\r\n") {
+		return fmt.Errorf("некорректный адрес шлюза: %q", host)
+	}
+	a.mu.Lock()
+	a.gatewayHost = trimmed
+	a.mu.Unlock()
+	a.saveSettings()
+	return nil
+}
+
+// GetGatewayHost returns the configured bind host for the local proxy gateway.
+func (a *App) GetGatewayHost() string {
+	a.mu.RLock()
+	h := a.gatewayHost
+	a.mu.RUnlock()
+	if strings.TrimSpace(h) == "" {
+		return "127.0.0.1"
+	}
+	return h
+}
+
+// GetLocalProxyPort returns the configured port for the local proxy gateway.
+func (a *App) GetLocalProxyPort() int {
+	a.mu.RLock()
+	p := a.localProxyPort
+	a.mu.RUnlock()
+	if p < 1 || p > 65535 {
+		return config.DefaultLocalProxyPort
+	}
+	return p
+}
+
+// SetLocalProxyPort configures and persists the local proxy gateway port.
+func (a *App) SetLocalProxyPort(port int) error {
+	if port < 1 || port > 65535 {
+		return fmt.Errorf("некорректный порт: %d", port)
+	}
+	a.mu.Lock()
+	a.localProxyPort = port
+	a.mu.Unlock()
+	a.saveSettings()
+	return nil
+}
+
+// CheckCurrentStatus probes all requested AI targets using the currently active
+// routing path: local proxy shield if running, otherwise active hosts route IPs,
+// otherwise direct system DNS / active OS VPN.
+func (a *App) CheckCurrentStatus(targets []domain.ServiceTarget) []domain.ProbeResult {
+	if len(targets) == 0 {
+		targets = domain.AllServiceTargets
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	if a.proxyServer.IsRunning() {
+		addr := a.proxyServer.GetAddr()
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			host = a.GetGatewayHost()
+			port = fmt.Sprintf("%d", a.GetLocalProxyPort())
+		}
+		if host == "0.0.0.0" {
+			host = "127.0.0.1"
+		} else if host == "::" {
+			host = "::1"
+		}
+		localProxyURL := "http://" + net.JoinHostPort(host, port)
+		return a.prober.ProbeProxyTargetsCtx(
+			ctx,
+			func(dctx context.Context, targetAddr string) (net.Conn, error) {
+				return proxy.DialViaUpstream(dctx, localProxyURL, targetAddr)
+			},
+			localProxyURL,
+			targets,
+		)
+	}
+
+	_, routes, _, _ := a.hostsMgr.GetActiveRoutes()
+	results := make([]domain.ProbeResult, len(targets))
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for i, tgt := range targets {
+		wg.Add(1)
+		go func(idx int, target domain.ServiceTarget) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results[idx] = domain.ProbeResult{
+					Target:    target,
+					Reason:    probe.ReasonCancelled,
+					LatencyMs: 9999,
+				}
+				return
+			}
+
+			if r, ok := routes[target]; ok && r.Enabled && strings.TrimSpace(r.IP) != "" {
+				res := a.prober.ProbeTargetIPCtx(ctx, strings.TrimSpace(r.IP), target)
+				res.ProviderID = r.ProviderID
+				if strings.TrimSpace(r.ProviderName) != "" {
+					res.ProviderName = r.ProviderName
+				} else {
+					res.ProviderName = "hosts"
+				}
+				results[idx] = res
+				return
+			}
+
+			res := a.prober.ProbeTargetIPCtx(ctx, probe.RepresentativeDomain(target), target)
+			res.ProviderID = "system"
+			res.ProviderName = "system"
+			results[idx] = res
+		}(i, tgt)
+	}
+	wg.Wait()
+	return results
+}
+
 // ToggleProxy enables or disables embedded local HTTP CONNECT proxy.
 func (a *App) ToggleProxy(enable bool, port int) (domain.RouteState, error) {
 	if port <= 0 {
-		port = 18080
+		port = a.GetLocalProxyPort()
+	} else if port != a.GetLocalProxyPort() {
+		_ = a.SetLocalProxyPort(port)
 	}
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	addr := net.JoinHostPort(a.GetGatewayHost(), fmt.Sprintf("%d", port))
 
 	if !enable {
 		a.disableAllAppProxies()

@@ -281,3 +281,46 @@ export namespace main {
 
 }
 
+export namespace proxy {
+	
+	export class ActiveTunnelInfo {
+	    id: number;
+	    host: string;
+	    route: string;
+	    duration_sec: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new ActiveTunnelInfo(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.host = source["host"];
+	        this.route = source["route"];
+	        this.duration_sec = source["duration_sec"];
+	    }
+	}
+	export class ProxyEvent {
+	    time: string;
+	    action: string;
+	    host?: string;
+	    route?: string;
+	    detail?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new ProxyEvent(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.time = source["time"];
+	        this.action = source["action"];
+	        this.host = source["host"];
+	        this.route = source["route"];
+	        this.detail = source["detail"];
+	    }
+	}
+
+}
+

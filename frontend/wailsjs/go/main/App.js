@@ -22,6 +22,10 @@ export function CheckConflicts() {
   return window['go']['main']['App']['CheckConflicts']();
 }
 
+export function CheckCurrentStatus(arg1) {
+  return window['go']['main']['App']['CheckCurrentStatus'](arg1);
+}
+
 export function ClearRoutes() {
   return window['go']['main']['App']['ClearRoutes']();
 }
@@ -38,16 +42,40 @@ export function DiagnoseRoutes() {
   return window['go']['main']['App']['DiagnoseRoutes']();
 }
 
+export function ExportConfigJSON() {
+  return window['go']['main']['App']['ExportConfigJSON']();
+}
+
+export function GetActiveTunnels() {
+  return window['go']['main']['App']['GetActiveTunnels']();
+}
+
 export function GetAutostart() {
   return window['go']['main']['App']['GetAutostart']();
+}
+
+export function GetGatewayHost() {
+  return window['go']['main']['App']['GetGatewayHost']();
+}
+
+export function GetGeminiAPIKey() {
+  return window['go']['main']['App']['GetGeminiAPIKey']();
 }
 
 export function GetHostsPath() {
   return window['go']['main']['App']['GetHostsPath']();
 }
 
+export function GetLocalProxyPort() {
+  return window['go']['main']['App']['GetLocalProxyPort']();
+}
+
 export function GetProviders() {
   return window['go']['main']['App']['GetProviders']();
+}
+
+export function GetProxyEvents(arg1) {
+  return window['go']['main']['App']['GetProxyEvents'](arg1);
 }
 
 export function GetStatus() {
@@ -56,6 +84,18 @@ export function GetStatus() {
 
 export function GetSystemProxyStatus() {
   return window['go']['main']['App']['GetSystemProxyStatus']();
+}
+
+export function GetUpstreamProxies() {
+  return window['go']['main']['App']['GetUpstreamProxies']();
+}
+
+export function GetUpstreamStrategy() {
+  return window['go']['main']['App']['GetUpstreamStrategy']();
+}
+
+export function ImportConfigJSON(arg1) {
+  return window['go']['main']['App']['ImportConfigJSON'](arg1);
 }
 
 export function LaunchAIApp(arg1) {
@@ -82,8 +122,28 @@ export function SetAutostart(arg1) {
   return window['go']['main']['App']['SetAutostart'](arg1);
 }
 
+export function SetGatewayHost(arg1) {
+  return window['go']['main']['App']['SetGatewayHost'](arg1);
+}
+
+export function SetGeminiAPIKey(arg1) {
+  return window['go']['main']['App']['SetGeminiAPIKey'](arg1);
+}
+
+export function SetLocalProxyPort(arg1) {
+  return window['go']['main']['App']['SetLocalProxyPort'](arg1);
+}
+
+export function SetUpstreamProxies(arg1) {
+  return window['go']['main']['App']['SetUpstreamProxies'](arg1);
+}
+
 export function SetUpstreamProxy(arg1) {
   return window['go']['main']['App']['SetUpstreamProxy'](arg1);
+}
+
+export function SetUpstreamStrategy(arg1) {
+  return window['go']['main']['App']['SetUpstreamStrategy'](arg1);
 }
 
 export function ShowWindow() {

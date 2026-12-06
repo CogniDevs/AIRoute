@@ -1,6 +1,16 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
+  import { fade, fly } from 'svelte/transition';
   import { lang, setLang, t, translateBackendMessage } from './lib/i18n';
+  import {
+    formatIPv4Input,
+    formatIPv6Input,
+    isValidGatewayAddress,
+    isValidIPv4,
+    isValidIPv6,
+    clampPort,
+    type IpMode
+  } from './lib/ipMask';
   import {
     GetStatus,
     GetProviders,
@@ -10,7 +20,21 @@
     ApplyRoutes,
     ClearRoutes,
     ToggleProxy,
+    SetGatewayHost,
+    GetGatewayHost,
+    GetLocalProxyPort,
+    SetLocalProxyPort,
+    CheckCurrentStatus,
     SetUpstreamProxy,
+    SetUpstreamProxies,
+    SetUpstreamStrategy,
+    GetUpstreamStrategy,
+    GetProxyEvents,
+    GetActiveTunnels,
+    GetUpstreamProxies,
+    ExportConfigJSON,
+    ImportConfigJSON,
+    NormalizeProxyURL,
     TestUpstreamProxy,
     CheckConflicts,
     ListAIApps,
@@ -29,10 +53,53 @@
     SetAutostart
   } from '../wailsjs/go/main/App.js';
   import { EventsOn, EventsOff } from '../wailsjs/runtime/runtime.js';
-  import { apps, diagnostics, domain } from '../wailsjs/go/models';
+  import { apps, diagnostics, domain, proxy } from '../wailsjs/go/models';
+  import {
+    AlertCircle,
+    CheckCircle2,
+    Activity,
+    HelpCircle,
+    RefreshCw,
+    Shield,
+    Server,
+    X,
+    ArrowUp,
+    ArrowDown,
+    Trash2,
+    Plus,
+    Copy,
+    Power,
+    Play,
+    Square,
+    ChevronRight,
+    ChevronDown,
+    Check
+  } from 'lucide-svelte';
+  import geminiSvg from './assets/images/services/gemini.svg?raw';
+  import claudeSvg from './assets/images/services/claude.svg?raw';
+  import chatgptSvg from './assets/images/services/chatgpt.svg?raw';
+  import antigravitySvg from './assets/images/services/antigravity.svg?raw';
+  import cursorSvg from './assets/images/services/cursor.svg?raw';
+  import copilotSvg from './assets/images/services/copilot.svg?raw';
+  import windsurfSvg from './assets/images/services/windsurf.svg?raw';
+  import grokSvg from './assets/images/services/grok.svg?raw';
 
-  type Tab = 'routes' | 'proxy' | 'servers' | 'settings';
+  const SERVICE_ICONS: Record<string, string> = {
+    gemini: geminiSvg,
+    claude: claudeSvg,
+    chatgpt: chatgptSvg,
+    antigravity: antigravitySvg,
+    cursor: cursorSvg,
+    copilot: copilotSvg,
+    windsurf: windsurfSvg,
+    grok: grokSvg
+  };
+
+  type Tab = 'routes' | 'settings';
+  type RouteMode = 'hosts' | 'proxy';
   let activeTab: Tab = 'routes';
+  let routeMode: RouteMode = 'hosts';
+  let showServersModal = false;
 
   const STORAGE_TARGET_ENABLED = 'airoute_target_enabled';
   const STORAGE_SERVER_TEST_TARGETS = 'airoute_server_test_targets';
@@ -74,11 +141,74 @@
   });
 
   let upstreamProxyInput = '';
+  let upstreamStrategy = 'ha';
+  let proxyEvents: proxy.ProxyEvent[] = [];
+  let activeTunnels: proxy.ActiveTunnelInfo[] = [];
+  let showProxyEvents = false;
+  let showPoolModal = false;
+  let showStrategyMenu = false;
+  let poolDraftList: string[] = [];
+  let poolNewProxy = '';
+  let poolInputMode: 'line' | 'fields' = 'line';
+  let poolHostMode: IpMode = 'v4';
+  let poolFieldScheme = 'socks5h';
+  let poolFieldHost = '';
+  let poolFieldPort = '';
+  let poolFieldUser = '';
+  let poolFieldPass = '';
+  let proxyPoolResults: Record<string, domain.ProbeResult[]> = {};
+  let testingPoolItem = '';
+  let gatewayIpMode: 'v4' | 'v6' = 'v4';
+  $: isGatewayHostValid = isValidGatewayAddress(localProxyHost, gatewayIpMode);
+
+  type ThemeMode = 'dark' | 'light' | 'system';
+  const ACCENT_PRESETS = [
+    { id: 'blue', primary: '#3b82f6', hover: '#60a5fa', glow: 'rgba(59, 130, 246, 0.25)' },
+    { id: 'indigo', primary: '#6366f1', hover: '#818cf8', glow: 'rgba(99, 102, 241, 0.25)' },
+    { id: 'emerald', primary: '#10b981', hover: '#34d399', glow: 'rgba(16, 185, 129, 0.25)' },
+    { id: 'amber', primary: '#f59e0b', hover: '#fbbf24', glow: 'rgba(245, 158, 11, 0.25)' },
+    { id: 'rose', primary: '#f43f5e', hover: '#fb7185', glow: 'rgba(244, 63, 94, 0.25)' }
+  ];
+  let themeMode: ThemeMode = (localStorage.getItem('airoute_theme') as ThemeMode) || 'dark';
+  let accentId: string = localStorage.getItem('airoute_accent') || 'blue';
+  let importFileEl: HTMLInputElement | null = null;
+
+  function applyAppearance(mode: ThemeMode, accent: string) {
+    const resolved =
+      mode === 'system'
+        ? (window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark')
+        : mode;
+    document.documentElement.setAttribute('data-theme', resolved);
+    const preset = ACCENT_PRESETS.find((a) => a.id === accent) || ACCENT_PRESETS[0];
+    document.documentElement.style.setProperty('--primary', preset.primary);
+    document.documentElement.style.setProperty('--primary-hover', preset.hover);
+    document.documentElement.style.setProperty('--primary-glow', preset.glow);
+    document.documentElement.style.setProperty('--border-focus', preset.primary);
+  }
+
+  function setThemeMode(mode: ThemeMode) {
+    themeMode = mode;
+    localStorage.setItem('airoute_theme', mode);
+    applyAppearance(themeMode, accentId);
+  }
+
+  function setAccentColor(id: string) {
+    accentId = id;
+    localStorage.setItem('airoute_accent', id);
+    applyAppearance(themeMode, accentId);
+  }
+  $: upstreamPoolItems = upstreamProxyInput
+    .split(/[,;\n\r]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  let localProxyHost: string = '127.0.0.1';
   let localProxyPort: number = 18080;
   let showProxyFormatHelp = false;
   let proxyCardEl: HTMLElement | null = null;
   let isTestingProxy = false;
   let proxyProbeResults: domain.ProbeResult[] = [];
+  let liveStatusResults: Record<string, domain.ProbeResult> = {};
+  let isCheckingLiveStatus = false;
   let isProxyProbeCollapsed = false;
   let conflicts: diagnostics.ConflictReport | null = null;
   let isCheckingConflicts = false;
@@ -414,6 +544,13 @@
   })();
 
   onMount(async () => {
+    applyAppearance(themeMode, accentId);
+    const mq = window.matchMedia('(prefers-color-scheme: light)');
+    const onSystemTheme = () => {
+      if (themeMode === 'system') applyAppearance('system', accentId);
+    };
+    mq.addEventListener('change', onSystemTheme);
+
     await Promise.all([refreshState(), loadProviders(), refreshConflicts(), refreshAIApps()]);
 
     EventsOn('proxy:status', (st: domain.RouteState) => {
@@ -422,6 +559,22 @@
       }
       refreshAIApps();
     });
+
+    EventsOn('diagnostics:changed', (rep: diagnostics.ConflictReport) => {
+      if (rep) {
+        conflicts = rep;
+      }
+    });
+
+    try {
+      upstreamStrategy = (await GetUpstreamStrategy()) || 'ha';
+      localProxyHost = (await GetGatewayHost()) || '127.0.0.1';
+      gatewayIpMode = localProxyHost.includes(':') ? 'v6' : 'v4';
+      localProxyPort = (await GetLocalProxyPort()) || 18080;
+    } catch {
+      upstreamStrategy = 'ha';
+    }
+    void refreshLiveStatus();
 
     try {
       autostartEnabled = await GetAutostart();
@@ -493,7 +646,252 @@
     EventsOff('probe:cancelled');
     EventsOff('probe:done');
     EventsOff('proxy:status');
+    EventsOff('diagnostics:changed');
   });
+
+  async function refreshProxyEvents() {
+    try {
+      const [evs, tunnels] = await Promise.all([GetProxyEvents(30), GetActiveTunnels()]);
+      proxyEvents = evs || [];
+      activeTunnels = tunnels || [];
+    } catch {
+      proxyEvents = [];
+      activeTunnels = [];
+    }
+  }
+
+  async function handleExportConfig() {
+    try {
+      const jsonStr = await ExportConfigJSON();
+      const blob = new Blob([jsonStr], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'airoute-config.json';
+      a.click();
+      URL.revokeObjectURL(url);
+      showNotice($t('settings.exportDone'), 3000);
+    } catch (err: any) {
+      errorMessage = String(err);
+    }
+  }
+
+  async function handleImportConfigFile(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      status = await ImportConfigJSON(text);
+      upstreamStrategy = (await GetUpstreamStrategy()) || 'ha';
+      const pool = await GetUpstreamProxies();
+      upstreamProxyInput = (pool && pool.length > 0) ? pool.join(', ') : (status.upstream_proxy || '');
+      await loadProviders();
+      showNotice($t('settings.importDone'), 3000);
+    } catch (err: any) {
+      errorMessage = String(err);
+    }
+  }
+
+  function shortProbeError(reason?: string): string {
+    const r = (reason || '').toLowerCase();
+    if (r.includes('region') || r.includes('geo') || r.includes('location')) return 'GEO';
+    if (r.includes('429') || r.includes('rate') || r.includes('unusual')) return '429';
+    if (r.includes('captcha') || r.includes('challenge') || r.includes('bot')) return 'BOT';
+    if (r.includes('timeout')) return 'TMO';
+    if (r.includes('passthrough')) return 'DIR';
+    return '×';
+  }
+
+  function localizeProbeReason(reason: string | undefined, currentLang: string): string {
+    const raw = (reason || '').trim();
+    const r = raw.toLowerCase();
+    if (currentLang === 'ru') {
+      if (r.includes('region') || r.includes('geo') || r.includes('location')) return 'Регион не поддерживается (геоблок)';
+      if (r.includes('429') || r.includes('rate') || r.includes('unusual')) return 'Лимит запросов / подозрительная активность (429)';
+      if (r.includes('captcha') || r.includes('challenge') || r.includes('bot')) return 'Блокировка анти-ботом / капча';
+      if (r.includes('timeout')) return 'Превышен таймаут соединения';
+      if (r.includes('passthrough')) return 'Провайдер не подменяет домен (passthrough)';
+      if (r.includes('tls')) return 'Ошибка проверки TLS-сертификата';
+      if (r.includes('stub')) return 'Заглушка провайдера (не проксирует)';
+      return raw ? translateBackendMessage(raw, 'ru') : 'Неизвестная ошибка';
+    }
+    if (r.includes('region') || r.includes('geo') || r.includes('location')) return 'Region not supported (Geo-blocked)';
+    if (r.includes('429') || r.includes('rate') || r.includes('unusual')) return 'Rate limited / Unusual traffic (429)';
+    if (r.includes('captcha') || r.includes('challenge') || r.includes('bot')) return 'Blocked by Anti-Bot / Captcha';
+    if (r.includes('timeout')) return 'Connection timeout';
+    if (r.includes('passthrough')) return 'Provider does not substitute this domain (passthrough)';
+    return raw ? translateBackendMessage(raw, 'en') : 'Unknown error';
+  }
+
+  function formatBadgeTooltip(serviceName: string, res: domain.ProbeResult | undefined, pending: boolean, currentLang: string): string {
+    if (pending) {
+      return `${serviceName}: ${$t('servers.probingEllipsis')}`;
+    }
+    if (!res) {
+      return `${serviceName}: ${$t('common.notTested')}`;
+    }
+    if (res.is_clean) {
+      return currentLang === 'ru'
+        ? `${serviceName}: Доступен (${res.latency_ms} мс)`
+        : `${serviceName}: Available (${res.latency_ms} ms)`;
+    }
+    return `${serviceName}: ${localizeProbeReason(res.reason, currentLang)}`;
+  }
+
+  function handleHostInput(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    if (gatewayIpMode === 'v4') {
+      localProxyHost = formatIPv4Input(input.value, localProxyHost);
+    } else {
+      localProxyHost = formatIPv6Input(input.value, localProxyHost);
+    }
+    input.value = localProxyHost;
+  }
+
+  function toggleGatewayIpMode() {
+    gatewayIpMode = gatewayIpMode === 'v4' ? 'v6' : 'v4';
+    localProxyHost = gatewayIpMode === 'v4' ? '127.0.0.1' : '::1';
+  }
+
+  function handlePoolHostInput(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const raw = input.value.trim();
+    // Smart paste: support ip:port:user:pass or ip:port directly into host field
+    if (raw.includes(':') && poolHostMode !== 'v6') {
+      const parts = raw.split(':');
+      if (parts.length === 4 && isValidIPv4(parts[0])) {
+        poolFieldHost = parts[0];
+        poolFieldPort = clampPort(parts[1]);
+        poolFieldUser = parts[2];
+        poolFieldPass = parts[3];
+        input.value = poolFieldHost;
+        return;
+      }
+      if (parts.length === 2 && parts[0] && /^\d{1,5}$/.test(parts[1])) {
+        poolFieldHost = poolHostMode === 'v4' ? formatIPv4Input(parts[0], poolFieldHost) : parts[0];
+        poolFieldPort = clampPort(parts[1]);
+        input.value = poolFieldHost;
+        return;
+      }
+    }
+
+    if (poolHostMode === 'v4') {
+      poolFieldHost = formatIPv4Input(input.value, poolFieldHost);
+    } else if (poolHostMode === 'v6') {
+      poolFieldHost = formatIPv6Input(input.value, poolFieldHost);
+    } else {
+      poolFieldHost = input.value.replace(/\s+/g, '');
+    }
+    input.value = poolFieldHost;
+  }
+
+  function handlePoolPortInput(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    poolFieldPort = clampPort(input.value);
+    input.value = poolFieldPort;
+  }
+
+  async function selectPoolStrategy(next: string) {
+    showStrategyMenu = false;
+    try {
+      await SetUpstreamStrategy(next);
+      upstreamStrategy = next;
+      await refreshProxyEvents();
+    } catch (err: any) {
+      errorMessage = String(err);
+    }
+  }
+
+  function openPoolModal() {
+    poolDraftList = [...upstreamPoolItems];
+    poolNewProxy = '';
+    showPoolModal = true;
+  }
+
+  async function addPoolProxy() {
+    let raw = '';
+    if (poolInputMode === 'fields') {
+      const h = poolFieldHost.trim();
+      const p = String(poolFieldPort).trim();
+      if (!h || !p) {
+        errorMessage = 'Укажите адрес и порт прокси';
+        return;
+      }
+      if (poolHostMode === 'v4' && !isValidIPv4(h)) {
+        errorMessage = 'Некорректный IPv4-адрес прокси';
+        return;
+      }
+      if (poolHostMode === 'v6' && !isValidIPv6(h)) {
+        errorMessage = 'Некорректный IPv6-адрес прокси';
+        return;
+      }
+      const u = poolFieldUser.trim();
+      const pw = poolFieldPass.trim();
+      const auth = u ? (pw ? `${encodeURIComponent(u)}:${encodeURIComponent(pw)}@` : `${encodeURIComponent(u)}@`) : '';
+      const hostPart = h.includes(':') && !h.startsWith('[') ? `[${h}]` : h;
+      raw = `${poolFieldScheme}://${auth}${hostPart}:${p}`;
+    } else {
+      raw = poolNewProxy.trim();
+    }
+    if (!raw) return;
+
+    try {
+      const normalized = await NormalizeProxyURL(raw, poolFieldScheme || 'socks5h');
+      if (!normalized) return;
+      if (!poolDraftList.includes(normalized)) {
+        poolDraftList = [...poolDraftList, normalized];
+      }
+      poolNewProxy = '';
+      poolFieldHost = '';
+      poolFieldPort = '';
+      poolFieldUser = '';
+      poolFieldPass = '';
+      errorMessage = '';
+    } catch (err: any) {
+      errorMessage = String(err);
+    }
+  }
+
+  function movePoolProxy(idx: number, dir: -1 | 1) {
+    const target = idx + dir;
+    if (target < 0 || target >= poolDraftList.length) return;
+    const copy = [...poolDraftList];
+    [copy[idx], copy[target]] = [copy[target], copy[idx]];
+    poolDraftList = copy;
+  }
+
+  function removePoolProxy(idx: number) {
+    poolDraftList = poolDraftList.filter((_, i) => i !== idx);
+  }
+
+  async function testPoolProxy(item: string) {
+    if (!item || testingPoolItem) return;
+    testingPoolItem = item;
+    errorMessage = '';
+    try {
+      const enabled = getEnabledTargets();
+      const res = await TestUpstreamProxy(item, enabled);
+      proxyPoolResults = { ...proxyPoolResults, [item]: res || [] };
+    } catch (err: any) {
+      errorMessage = String(err);
+    } finally {
+      testingPoolItem = '';
+    }
+  }
+
+  async function savePoolModal() {
+    try {
+      status = await SetUpstreamProxies(poolDraftList);
+      await SetUpstreamStrategy(upstreamStrategy);
+      upstreamProxyInput = poolDraftList.join(', ');
+      showPoolModal = false;
+      await refreshProxyEvents();
+    } catch (err: any) {
+      errorMessage = String(err);
+    }
+  }
 
   async function refreshState() {
     try {
@@ -694,6 +1092,7 @@
   }
 
   function handleWindowClick(e: MouseEvent) {
+    showStrategyMenu = false;
     if (!showProxyFormatHelp) return;
     const target = e.target as Node | null;
     if (proxyCardEl && target && !proxyCardEl.contains(target)) {
@@ -739,7 +1138,7 @@
     isTestingProxy = true;
     errorMessage = '';
     try {
-      const target = upstreamProxyInput.trim() || status.upstream_proxy || '';
+      const target = upstreamPoolItems[0] || status.upstream_proxy || '';
       const enabled = getEnabledTargets();
       proxyProbeResults = await TestUpstreamProxy(target, enabled);
       isProxyProbeCollapsed = false;
@@ -748,6 +1147,54 @@
       errorMessage = String(err);
     } finally {
       isTestingProxy = false;
+    }
+  }
+
+  async function refreshLiveStatus() {
+    if (isCheckingLiveStatus) return;
+    isCheckingLiveStatus = true;
+    try {
+      const res = await CheckCurrentStatus(ALL_SERVICES.map((s) => s.id));
+      const next: Record<string, domain.ProbeResult> = {};
+      const nextMatrix = { ...probeMatrix };
+      let routesUpdated = false;
+      let matrixUpdated = false;
+
+      for (const r of res || []) {
+        next[r.target] = r;
+
+        // When probing via active hosts routes, sync fresh latency & health back into the route cards and provider matrix.
+        if (!status.proxy_running && r.provider_id && r.provider_id !== 'system') {
+          const activeRoute = status.routes?.[r.target];
+          if (activeRoute && activeRoute.enabled) {
+            if (r.is_clean && r.latency_ms > 0) {
+              activeRoute.latency_ms = r.latency_ms;
+              activeRoute.error = '';
+              routesUpdated = true;
+            } else if (!r.is_clean && r.reason) {
+              activeRoute.error = r.reason;
+              routesUpdated = true;
+            }
+          }
+
+          if (r.provider_id !== 'auto') {
+            nextMatrix[`${r.provider_id}:${r.target}`] = r;
+            matrixUpdated = true;
+          }
+        }
+      }
+
+      liveStatusResults = next;
+      if (matrixUpdated) {
+        probeMatrix = nextMatrix;
+      }
+      if (routesUpdated) {
+        status = { ...status, routes: { ...status.routes } } as domain.RouteState;
+      }
+    } catch {
+      // Ignore transient probe errors on background status refresh.
+    } finally {
+      isCheckingLiveStatus = false;
     }
   }
 
@@ -945,7 +1392,7 @@
       newEndpoint = '';
       newIP = '';
       await loadProviders();
-      activeTab = 'servers';
+      showServersModal = true;
       showNotice($t('notices.serverAdded', { name: p.name }), 3000);
     } catch (err: any) {
       errorMessage = String(err);
@@ -974,28 +1421,10 @@
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
           <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
         </svg>
-        <span>{$t('nav.smartHosts')}</span>
-      </button>
-
-      <button class="nav-item" class:active={activeTab === 'proxy'} on:click={() => activeTab = 'proxy'}>
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
-        </svg>
-        <span>{$t('nav.proxyShield')}</span>
+        <span>{$t('nav.routing')}</span>
         {#if conflicts?.hasConflicts}
           <span class="count-pill warn-pill">{conflicts.items.length}</span>
         {/if}
-      </button>
-
-      <button class="nav-item" class:active={activeTab === 'servers'} on:click={() => activeTab = 'servers'}>
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
-          <rect x="2" y="2" width="20" height="8" rx="2" ry="2"></rect>
-          <rect x="2" y="14" width="20" height="8" rx="2" ry="2"></rect>
-          <line x1="6" y1="6" x2="6.01" y2="6"></line>
-          <line x1="6" y1="18" x2="6.01" y2="18"></line>
-        </svg>
-        <span>{$t('nav.dnsGateways')}</span>
-        <span class="count-pill">{providers.length}</span>
       </button>
 
       <button class="nav-item" class:active={activeTab === 'settings'} on:click={() => activeTab = 'settings'}>
@@ -1026,41 +1455,62 @@
   <!-- Notifications -->
   {#if errorMessage}
     <div class="notification-bar error">
-      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
-        <circle cx="12" cy="12" r="10"></circle>
-        <line x1="12" y1="8" x2="12" y2="12"></line>
-        <line x1="12" y1="16" x2="12.01" y2="16"></line>
-      </svg>
+      <AlertCircle size={16} />
       <span>{translateBackendMessage(errorMessage, $lang)}</span>
       <button class="icon-close" on:click={() => errorMessage = ''} aria-label={$t('common.close')}>
-        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
-          <line x1="18" y1="6" x2="6" y2="18"></line>
-          <line x1="6" y1="6" x2="18" y2="18"></line>
-        </svg>
+        <X size={14} />
       </button>
     </div>
   {/if}
 
   {#if successNotice}
     <div class="notification-bar success">
-      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
-        <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path>
-        <polyline points="22 4 12 14.01 9 11.01"></polyline>
-      </svg>
+      <CheckCircle2 size={16} />
       <span>{successNotice}</span>
       <button class="icon-close" on:click={() => showNotice('')} aria-label={$t('common.close')}>
-        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
-          <line x1="18" y1="6" x2="6" y2="18"></line>
-          <line x1="6" y1="6" x2="18" y2="18"></line>
-        </svg>
+        <X size={14} />
       </button>
     </div>
   {/if}
 
   <!-- Main Content -->
   <main class="view-body">
-    <!-- 1. ROUTES TAB (Main smart patcher control) -->
+    <!-- 1. ROUTING TAB (Smart Hosts + Proxy Shield mode switcher) -->
     {#if activeTab === 'routes'}
+      <div class="mode-switcher" role="tablist" aria-label={$t('nav.routing')}>
+        <div class="mode-thumb" class:is-proxy={routeMode === 'proxy'}></div>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={routeMode === 'hosts'}
+          class="mode-btn"
+          class:active={routeMode === 'hosts'}
+          on:click={() => routeMode = 'hosts'}
+        >
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+            <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+          </svg>
+          <span class="mode-title">{$t('nav.smartHosts')}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={routeMode === 'proxy'}
+          class="mode-btn"
+          class:active={routeMode === 'proxy'}
+          on:click={() => routeMode = 'proxy'}
+        >
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+          </svg>
+          <span class="mode-title">{$t('nav.proxyShield')}</span>
+          {#if status.proxy_running}
+            <span class="status-indicator active"></span>
+          {/if}
+        </button>
+      </div>
+
+      {#if routeMode === 'hosts'}
       <div class="routes-view">
         <!-- Hosts Status Hero Card -->
         <div class="status-hero">
@@ -1140,7 +1590,7 @@
         <div class="hosts-hint-banner">
           <div class="hosts-hint-text">
             <strong>Smart Hosts</strong> {$t('routes.hintPrefix')} <code>hosts</code> {$t('routes.hintMiddle')} <code>hosts</code> —
-            <button class="link-inline" on:click={() => activeTab = 'proxy'}>{$t('routes.hintLink')}</button>.
+            <button class="link-inline" on:click={() => routeMode = 'proxy'}>{$t('routes.hintLink')}</button>.
           </div>
           {#if conflicts?.vpnActive}
             <span class="badge badge-warn">{$t('routes.vpnActiveBadge')}</span>
@@ -1153,6 +1603,15 @@
             <input type="checkbox" bind:checked={hideBrokenInSelectors} />
             <span>{$t('routes.hideBrokenInSelectors')}</span>
           </label>
+          <button type="button" class="btn-secondary btn-sm icon-pill-btn" on:click={() => showServersModal = true} title={$t('nav.dnsGateways')}>
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="2" y="3" width="20" height="7" rx="2"></rect>
+              <rect x="2" y="14" width="20" height="7" rx="2"></rect>
+              <line x1="6" y1="6.5" x2="6.01" y2="6.5"></line>
+              <line x1="6" y1="17.5" x2="6.01" y2="17.5"></line>
+            </svg>
+            <span>{$t('nav.dnsGateways')} ({providers.length})</span>
+          </button>
         </div>
 
         <!-- Service Cards Grid -->
@@ -1164,6 +1623,15 @@
                   <input type="checkbox" bind:checked={targetEnabled[srv.id]} on:change={saveTargetEnabled} />
                   <span class="checkmark"></span>
                 </label>
+
+                <div class="service-icon-box" aria-hidden="true">
+                  {@html SERVICE_ICONS[srv.id] || ''}
+                  <span
+                    class="service-status-dot"
+                    class:ok={status.routes?.[srv.id]?.enabled && status.routes?.[srv.id]?.ip && !status.routes?.[srv.id]?.error}
+                    class:err={Boolean(status.failed_targets?.[srv.id] || status.routes?.[srv.id]?.error)}
+                  ></span>
+                </div>
 
                 <div class="service-info">
                   <div class="service-name-row">
@@ -1180,7 +1648,10 @@
                       <span class="route-ip">{status.routes[srv.id].ip}</span>
                       <span class="sep">|</span>
                       <span class="route-prov">{status.routes[srv.id].provider_name || 'Smart DNS'}</span>
-                      {#if status.routes[srv.id].latency_ms > 0}
+                      {#if status.routes[srv.id].error}
+                        <span class="sep">|</span>
+                        <span class="route-error-badge">{localizeProbeReason(status.routes[srv.id].error, $lang)}</span>
+                      {:else if status.routes[srv.id].latency_ms > 0}
                         <span class="sep">|</span>
                         <span class="route-lat">{status.routes[srv.id].latency_ms} ms</span>
                       {/if}
@@ -1241,51 +1712,55 @@
       </div>
 
     <!-- 2. PROXY SHIELD & AI AGENTS TAB -->
-    {:else if activeTab === 'proxy'}
+    {:else}
       <div class="proxy-view">
-        <!-- Upstream Proxy + Local Gateway -->
-        <div class="proxy-card-shell" bind:this={proxyCardEl}>
-          <div class="proxy-banner">
-            <div class="proxy-info">
+        <!-- Local Gateway + Proxy Pool Grid (FlClash style, zero dead space) -->
+        <div class="gateway-grid" bind:this={proxyCardEl}>
+          <div class="proxy-banner gateway-card-flex">
+            <div class="gateway-left-col">
               <div class="proxy-header">
-                <span class="proxy-title">{$t('proxy.upstreamTitle')}</span>
-                <span
-                  class="tag-noroot has-tip"
-                  title={$t('proxy.failClosedTip')}
-                >Fail-Closed</span>
+                <span class="status-indicator" class:active={status.proxy_running}></span>
+                <span class="proxy-title">{$t('proxy.gatewayTitle')}</span>
+                <span class="tag-noroot has-tip" title={$t('proxy.failClosedTip')}>Fail-Closed</span>
                 {#if status.proxy_running}
                   <button class="btn-copy btn-copy-compact" on:click={copyProxyEnv} title={$t('proxy.copyGatewayTip')}>
-                    <span>{$t('proxy.gatewayActive', { addr: status.proxy_addr || `127.0.0.1:${localProxyPort}` })}</span>
-                    <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
-                      <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-                      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-                    </svg>
+                    <span>{status.proxy_addr || `${localProxyHost}:${localProxyPort}`}</span>
+                    <Copy size={13} />
                   </button>
-                {:else}
-                  <span class="muted-inline">{$t('proxy.gatewayStopped')}</span>
                 {/if}
               </div>
 
-              <div class="proxy-upstream">
-                <div class="proxy-input-wrap">
+              <div class="gateway-addr-fields">
+                <div class="port-field field-grow" class:field-invalid={localProxyHost.trim() !== '' && !isGatewayHostValid}>
+                  <span>{$t('proxy.hostLabel')}</span>
                   <input
                     type="text"
-                    class="proxy-upstream-input"
-                    bind:value={upstreamProxyInput}
-                    placeholder={$t('proxy.upstreamPlaceholder')}
-                    aria-label={$t('proxy.upstreamAriaLabel')}
+                    class="host-input"
+                    value={localProxyHost}
+                    on:input={handleHostInput}
+                    on:blur={() => {
+                      if (isGatewayHostValid) {
+                        void SetGatewayHost(localProxyHost);
+                      }
+                    }}
+                    maxlength={gatewayIpMode === 'v4' ? 15 : 39}
+                    inputmode={gatewayIpMode === 'v4' ? 'decimal' : 'text'}
+                    placeholder={gatewayIpMode === 'v4' ? '127.0.0.1' : '::1'}
+                    disabled={status.proxy_running}
+                    aria-label={$t('proxy.hostLabel')}
                   />
                   <button
                     type="button"
-                    class="btn-help-icon"
-                    class:active={showProxyFormatHelp}
-                    title={$t('proxy.formatsTip')}
-                    aria-label={$t('proxy.formatsTip')}
-                    on:click|stopPropagation={() => showProxyFormatHelp = !showProxyFormatHelp}
-                  >?</button>
+                    class="ip-mode-badge"
+                    disabled={status.proxy_running}
+                    on:click={toggleGatewayIpMode}
+                    title="IPv4 / IPv6"
+                  >
+                    {gatewayIpMode.toUpperCase()}
+                  </button>
                 </div>
 
-                <label class="port-field" title={$t('proxy.portTip')}>
+                <label class="port-field field-port-grow" title={$t('proxy.portTip')}>
                   <span>{$t('proxy.portLabel')}</span>
                   <input
                     type="number"
@@ -1293,42 +1768,90 @@
                     max="65535"
                     class="port-input"
                     bind:value={localProxyPort}
+                    on:blur={() => {
+                      const p = Number(localProxyPort);
+                      if (p >= 1 && p <= 65535) {
+                        void SetLocalProxyPort(p);
+                      }
+                    }}
                     disabled={status.proxy_running}
                     aria-label={$t('proxy.portAriaLabel')}
                   />
                 </label>
-
-                <button
-                  class="btn-upstream-test"
-                  disabled={isTestingProxy}
-                  on:click={handleTestUpstreamProxy}
-                  title={$t('proxy.testTip')}
-                >
-                  {isTestingProxy ? $t('common.checking') : $t('common.check')}
-                </button>
               </div>
             </div>
+
+            <button
+              type="button"
+              class="gateway-power-circle"
+              class:running={status.proxy_running}
+              on:click={async () => {
+                if (!status.proxy_running && !isGatewayHostValid) {
+                  errorMessage = gatewayIpMode === 'v4' ? 'Введите корректный IPv4-адрес шлюза' : 'Введите корректный IPv6-адрес шлюза';
+                  return;
+                }
+                try {
+                  const port = Number(localProxyPort) || 18080;
+                  await SetGatewayHost(localProxyHost);
+                  status = await ToggleProxy(!status.proxy_running, port);
+                  await refreshAIApps();
+                  void refreshLiveStatus();
+                } catch (err) {
+                  errorMessage = String(err);
+                }
+              }}
+              title={status.proxy_running ? $t('proxy.stopGateway') : $t('proxy.startGateway')}
+              aria-label={status.proxy_running ? $t('proxy.stopGateway') : $t('proxy.startGateway')}
+            >
+              {#if status.proxy_running}
+                <Square size={18} fill="currentColor" />
+              {:else}
+                <Play size={20} fill="currentColor" />
+              {/if}
+            </button>
           </div>
 
-          {#if showProxyFormatHelp}
-            <div class="proxy-format-popover" role="region" aria-label={$t('proxy.formatPopoverAria')}>
-              <div class="popover-head">
-                <strong>{$t('proxy.formatPopoverTitle')}</strong>
-                <button type="button" class="icon-close" on:click={() => showProxyFormatHelp = false} aria-label={$t('proxy.closeHelpAria')}>
-                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
-                    <line x1="18" y1="6" x2="6" y2="18"></line>
-                    <line x1="6" y1="6" x2="18" y2="18"></line>
-                  </svg>
-                </button>
+          <div class="proxy-banner proxy-banner-stack pool-dash-card">
+            <div class="proxy-banner-top">
+              <div class="proxy-header">
+                <Server size={15} />
+                <span class="proxy-title">{$t('proxy.poolBtn')}</span>
+                <span class="count-pill">{upstreamStrategy.toUpperCase()}</span>
               </div>
-              <div class="popover-grid">
-                <div><span class="fmt-label">{$t('proxy.fmtSocks5hLabel')}</span> <code>socks5h://user:pass@host:1080</code></div>
-                <div><span class="fmt-label">{$t('proxy.fmtOtherLabel')}</span> <code>socks5://user:pass@host:1080</code>, <code>http://user:pass@host:8080</code>, <code>https://host:443</code></div>
-                <div><span class="fmt-label">{$t('proxy.fmtShortLabel')}</span> <code>ip:port:user:pass</code> / <code>user:pass@ip:port</code></div>
-                <div><span class="fmt-label">{$t('proxy.fmtFailClosedLabel')}</span> {$t('proxy.fmtFailClosedDesc')}</div>
-              </div>
+
+              <button
+                type="button"
+                class="icon-circle-btn"
+                on:click={async () => {
+                  showProxyEvents = true;
+                  await refreshProxyEvents();
+                }}
+                title={$t('proxy.eventsTitle')}
+                aria-label={$t('proxy.eventsTitle')}
+              >
+                <Activity size={15} />
+              </button>
             </div>
-          {/if}
+
+            <button
+              type="button"
+              class="pool-dash-trigger"
+              on:click={openPoolModal}
+              title={$t('proxy.poolModalTitle')}
+            >
+              <span class="pool-dash-value">
+                {#if upstreamPoolItems.length === 0}
+                  {$t('proxy.notConfigured')}
+                {:else}
+                  <code>{upstreamPoolItems[0]}</code>
+                  {#if upstreamPoolItems.length > 1}
+                    <span class="count-pill">{$t('proxy.backupCount', { count: upstreamPoolItems.length - 1 })}</span>
+                  {/if}
+                {/if}
+              </span>
+              <ChevronRight size={16} />
+            </button>
+          </div>
         </div>
 
         <div class="vpn-note-bar">
@@ -1337,38 +1860,6 @@
           </p>
           <p>{$t('proxy.launchHint')}</p>
         </div>
-
-        {#if proxyProbeResults.length > 0}
-          <div class="section-card">
-            <div class="section-header-row">
-              <div>
-                <h3>{$t('proxy.probeCardTitle')}</h3>
-                <span class="muted-text">
-                  {proxyProbeResults[0].provider_name} · OK: {proxyProbeResults.filter((r) => r.is_clean).length}/{proxyProbeResults.length}
-                </span>
-              </div>
-              <button
-                class="btn-secondary btn-sm"
-                on:click={() => isProxyProbeCollapsed = !isProxyProbeCollapsed}
-              >
-                {isProxyProbeCollapsed ? $t('proxy.expand') : $t('proxy.collapse')}
-              </button>
-            </div>
-            {#if !isProxyProbeCollapsed}
-              <div class="proxy-probe-grid">
-                {#each proxyProbeResults as res}
-                  <div class="probe-chip" class:ok={res.is_clean} class:fail={!res.is_clean}>
-                    <div class="probe-chip-top">
-                      <strong>{res.target}</strong>
-                      <span>{res.is_clean ? `${res.latency_ms} ${$t('common.ms')}` : $t('common.error')}</span>
-                    </div>
-                    <div class="probe-chip-reason">{translateBackendMessage(res.reason, $lang)}</div>
-                  </div>
-                {/each}
-              </div>
-            {/if}
-          </div>
-        {/if}
 
         <!-- AI Agents Integration -->
         <div class="section-card">
@@ -1523,8 +2014,189 @@
         </div>
       </div>
 
-    <!-- 2. SERVERS TAB (DNS latency scanner & quick switch) -->
-    {:else if activeTab === 'servers'}
+      {/if}
+
+    <!-- 3. SETTINGS TAB -->
+    {:else if activeTab === 'settings'}
+      <div class="settings-view">
+        <div class="view-toolbar">
+          <div class="toolbar-info">
+            <h2>{$t('settings.title')}</h2>
+            <p>{$t('settings.subtitle')}</p>
+          </div>
+        </div>
+
+        <div class="settings-form">
+          <div class="grouped-list">
+            <div class="grouped-row">
+              <div class="setting-desc">
+                <span class="setting-title">{$t('settings.languageTitle')}</span>
+                <span class="setting-sub">{$t('settings.languageSub')}</span>
+              </div>
+              <div class="lang-switcher lang-switcher-inline" role="group" aria-label={$t('nav.langLabel')}>
+                <button type="button" class="lang-btn" class:active={$lang === 'en'} on:click={() => setLang('en')}>EN</button>
+                <button type="button" class="lang-btn" class:active={$lang === 'ru'} on:click={() => setLang('ru')}>RU</button>
+              </div>
+            </div>
+
+            <div class="grouped-row">
+              <div class="setting-desc">
+                <span class="setting-title">{$t('settings.themeTitle')}</span>
+                <span class="setting-sub">{$t('settings.themeSub')}</span>
+              </div>
+              <div class="appearance-controls">
+                <div class="lang-switcher lang-switcher-inline" role="group" aria-label={$t('settings.themeTitle')}>
+                  <button type="button" class="lang-btn" class:active={themeMode === 'dark'} on:click={() => setThemeMode('dark')}>{$t('settings.themeDark')}</button>
+                  <button type="button" class="lang-btn" class:active={themeMode === 'light'} on:click={() => setThemeMode('light')}>{$t('settings.themeLight')}</button>
+                  <button type="button" class="lang-btn" class:active={themeMode === 'system'} on:click={() => setThemeMode('system')}>{$t('settings.themeSystem')}</button>
+                </div>
+                <div class="accent-dots" role="group" aria-label={$t('settings.accentTitle')}>
+                  {#each ACCENT_PRESETS as preset}
+                    <button
+                      type="button"
+                      class="accent-dot"
+                      class:active={accentId === preset.id}
+                      style="background-color: {preset.primary};"
+                      on:click={() => setAccentColor(preset.id)}
+                      aria-label={preset.id}
+                    ></button>
+                  {/each}
+                </div>
+              </div>
+            </div>
+
+            <div class="grouped-row">
+              <div class="setting-desc">
+                <span class="setting-title">{$t('settings.backupTitle')}</span>
+                <span class="setting-sub">{$t('settings.backupSub')}</span>
+              </div>
+              <div class="backup-actions">
+                <button type="button" class="btn-secondary btn-sm" on:click={handleExportConfig}>{$t('settings.exportBtn')}</button>
+                <button type="button" class="btn-secondary btn-sm" on:click={() => importFileEl?.click()}>{$t('settings.importBtn')}</button>
+                <input
+                  bind:this={importFileEl}
+                  type="file"
+                  accept=".json,application/json"
+                  style="display: none;"
+                  on:change={handleImportConfigFile}
+                />
+              </div>
+            </div>
+
+            <div class="grouped-row">
+              <div class="setting-desc">
+                <span class="setting-title">{$t('settings.autostartTitle')}</span>
+                <span class="setting-sub">{$t('settings.autostartSubPrefix')}<code>--minimized</code>{$t('settings.autostartSubSuffix')}</span>
+              </div>
+              <label class="custom-checkbox" title={autostartEnabled ? $t('settings.autostartDisableTip') : $t('settings.autostartEnableTip')}>
+                <input
+                  type="checkbox"
+                  checked={autostartEnabled}
+                  disabled={isTogglingAutostart}
+                  on:change={handleToggleAutostart}
+                />
+                <span class="checkmark"></span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Architecture Info -->
+          <div class="setting-card info-card">
+            <div class="setting-desc">
+              <span class="setting-title">{$t('settings.aboutTitle')}</span>
+              <span class="setting-sub">
+                {$t('settings.aboutPart1')} <b>Smart Hosts Patcher</b>.
+                {$t('settings.aboutPart2')} <code>hosts</code> {$t('settings.aboutPart3')}
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+    {/if}
+  </main>
+
+  <footer class="app-footer">
+    <div class="footer-badges">
+      {#each ALL_SERVICES as svc}
+        {@const res = liveStatusResults[svc.id]}
+        <span
+          class="s-badge s-badge-icon"
+          class:ok={res && res.is_clean}
+          class:fail={res && !res.is_clean}
+          class:pending={isCheckingLiveStatus && !res}
+          title={formatBadgeTooltip(svc.name, res, isCheckingLiveStatus && !res, $lang)}
+        >
+          <span class="mini-svc-icon">{@html SERVICE_ICONS[svc.id] || ''}</span>
+          {#if isCheckingLiveStatus && !res}
+            ...
+          {:else if res?.is_clean}
+            {res.latency_ms}ms
+          {:else if res}
+            {shortProbeError(res.reason)}
+          {:else}
+            --
+          {/if}
+        </span>
+      {/each}
+    </div>
+
+    <div class="footer-controls">
+      <span class="live-mode-pill">
+        {status.proxy_running
+          ? $t('routes.liveModeProxy')
+          : status.patched_count > 0
+            ? $t('routes.liveModeHosts')
+            : $t('routes.liveModeSystem')}
+      </span>
+      <button
+        type="button"
+        class="btn-icon-sm"
+        disabled={isCheckingLiveStatus}
+        on:click={refreshLiveStatus}
+        title={isCheckingLiveStatus ? $t('routes.liveStatusChecking') : $t('routes.liveStatusRefresh')}
+        aria-label={$t('routes.liveStatusRefresh')}
+      >
+        <RefreshCw size={13} class={isCheckingLiveStatus ? 'spin' : ''} />
+      </button>
+    </div>
+  </footer>
+
+  <!-- Edit Provider Modal -->
+  {#if showServersModal}
+    <div class="sheet-backdrop" transition:fade={{ duration: 180 }} on:click|self={() => showServersModal = false} on:keydown={(e) => e.key === 'Escape' && (showServersModal = false)}>
+      <div class="side-sheet side-sheet-wide" transition:fly={{ x: 480, duration: 220, opacity: 1 }}>
+        <div class="modal-header">
+          <span class="modal-title">{$t('nav.dnsGateways')} ({providers.length})</span>
+          <div class="modal-head-actions">
+            <button class="btn-action danger" disabled={isScanning || isApplying} on:click={handleResetProviders}><span>{$t('settings.resetDefaults')}</span></button>
+            <button type="button" class="icon-close" on:click={() => showServersModal = false} aria-label={$t('common.close')}>
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+            </button>
+          </div>
+        </div>
+        <div class="modal-body modal-scroll-body">
+          <!-- Add Custom Server Section -->
+          <div class="setting-card form-box">
+            <div class="setting-desc">
+              <span class="setting-title">{$t('settings.addCustomTitle')}</span>
+              <span class="setting-sub">{$t('settings.addCustomSub')}</span>
+            </div>
+
+            <div class="add-grid">
+              <input type="text" placeholder={$t('settings.newNamePlaceholder')} bind:value={newName} />
+              <input type="text" placeholder={$t('settings.newEndpointPlaceholder')} bind:value={newEndpoint} />
+              <input type="text" placeholder={$t('settings.newIpPlaceholder')} bind:value={newIP} />
+              <button class="btn-primary" on:click={handleAddCustom}>
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                  <line x1="12" y1="5" x2="12" y2="19"></line>
+                  <line x1="5" y1="12" x2="19" y2="12"></line>
+                </svg>
+                <span>{$t('common.add')}</span>
+              </button>
+            </div>
+          </div>
+
+
       <div class="servers-view">
         <div class="view-toolbar">
           <div class="toolbar-info">
@@ -1668,19 +2340,19 @@
                   <div class="service-badges">
                     {#each activeServerServices as s}
                       <span
-                        class="s-badge"
+                        class="s-badge s-badge-icon"
                         class:ok={probeMatrix[`${prov.id}:${s.id}`]?.is_clean}
                         class:fail={probeMatrix[`${prov.id}:${s.id}`] && !probeMatrix[`${prov.id}:${s.id}`]?.is_clean}
                         class:pending={probingProviders.has(prov.id)}
-                        title={`${s.name}: ${probeMatrix[`${prov.id}:${s.id}`]?.reason ? translateBackendMessage(probeMatrix[`${prov.id}:${s.id}`].reason, $lang) : (probingProviders.has(prov.id) ? $t('servers.probingEllipsis') : $t('common.notTested'))}`}
+                        title={formatBadgeTooltip(s.name, probeMatrix[`${prov.id}:${s.id}`], probingProviders.has(prov.id), $lang)}
                       >
-                        {s.id.slice(0, 3).toUpperCase()}:
+                        <span class="mini-svc-icon">{@html SERVICE_ICONS[s.id] || ''}</span>
                         {#if probingProviders.has(prov.id)}
                           ...
                         {:else if probeMatrix[`${prov.id}:${s.id}`]?.is_clean}
                           {probeMatrix[`${prov.id}:${s.id}`].latency_ms}ms
                         {:else if probeMatrix[`${prov.id}:${s.id}`]}
-                          ×
+                          {shortProbeError(probeMatrix[`${prov.id}:${s.id}`].reason)}
                         {:else}
                           -
                         {/if}
@@ -1754,101 +2426,12 @@
         </div>
       </div>
 
-    <!-- 3. SETTINGS TAB (Custom servers & info) -->
-    {:else if activeTab === 'settings'}
-      <div class="settings-view">
-        <div class="view-toolbar">
-          <div class="toolbar-info">
-            <h2>{$t('settings.title')}</h2>
-            <p>{$t('settings.subtitle')}</p>
-          </div>
-          <div class="toolbar-controls">
-            <button class="btn-action secondary" disabled={isSyncingCatalog || isScanning} on:click={handleSyncCatalog}>
-              <span>{$t('settings.syncCatalog')}</span>
-            </button>
-            <button class="btn-action danger" disabled={isScanning || isApplying} on:click={handleResetProviders}>
-              <span>{$t('settings.resetDefaults')}</span>
-            </button>
-          </div>
-        </div>
 
-        <div class="settings-form">
-          <!-- Language Section -->
-          <div class="setting-card setting-row-card">
-            <div class="setting-desc" style="margin-bottom: 0;">
-              <span class="setting-title">{$t('settings.languageTitle')}</span>
-              <span class="setting-sub">{$t('settings.languageSub')}</span>
-            </div>
-            <div class="lang-switcher lang-switcher-inline" role="group" aria-label={$t('nav.langLabel')}>
-              <button
-                type="button"
-                class="lang-btn"
-                class:active={$lang === 'en'}
-                on:click={() => setLang('en')}
-              >EN</button>
-              <button
-                type="button"
-                class="lang-btn"
-                class:active={$lang === 'ru'}
-                on:click={() => setLang('ru')}
-              >RU</button>
-            </div>
-          </div>
-
-          <!-- Autostart & Tray Section -->
-          <div class="setting-card setting-row-card">
-            <div class="setting-desc" style="margin-bottom: 0;">
-              <span class="setting-title">{$t('settings.autostartTitle')}</span>
-              <span class="setting-sub">{$t('settings.autostartSubPrefix')}<code>--minimized</code>{$t('settings.autostartSubSuffix')}</span>
-            </div>
-            <label class="custom-checkbox" title={autostartEnabled ? $t('settings.autostartDisableTip') : $t('settings.autostartEnableTip')}>
-              <input
-                type="checkbox"
-                checked={autostartEnabled}
-                disabled={isTogglingAutostart}
-                on:change={handleToggleAutostart}
-              />
-              <span class="checkmark"></span>
-            </label>
-          </div>
-
-          <!-- Add Custom Server Section -->
-          <div class="setting-card form-box">
-            <div class="setting-desc">
-              <span class="setting-title">{$t('settings.addCustomTitle')}</span>
-              <span class="setting-sub">{$t('settings.addCustomSub')}</span>
-            </div>
-
-            <div class="add-grid">
-              <input type="text" placeholder={$t('settings.newNamePlaceholder')} bind:value={newName} />
-              <input type="text" placeholder={$t('settings.newEndpointPlaceholder')} bind:value={newEndpoint} />
-              <input type="text" placeholder={$t('settings.newIpPlaceholder')} bind:value={newIP} />
-              <button class="btn-primary" on:click={handleAddCustom}>
-                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
-                  <line x1="12" y1="5" x2="12" y2="19"></line>
-                  <line x1="5" y1="12" x2="19" y2="12"></line>
-                </svg>
-                <span>{$t('common.add')}</span>
-              </button>
-            </div>
-          </div>
-
-          <!-- Architecture Info -->
-          <div class="setting-card info-card">
-            <div class="setting-desc">
-              <span class="setting-title">{$t('settings.aboutTitle')}</span>
-              <span class="setting-sub">
-                {$t('settings.aboutPart1')} <b>Smart Hosts Patcher</b>.
-                {$t('settings.aboutPart2')} <code>hosts</code> {$t('settings.aboutPart3')}
-              </span>
-            </div>
-          </div>
         </div>
       </div>
-    {/if}
-  </main>
+    </div>
+  {/if}
 
-  <!-- Edit Provider Modal -->
   {#if isEditModalOpen && editingProvider}
     <div class="modal-backdrop" on:click|self={closeEditModal} on:keydown={(e) => e.key === 'Escape' && closeEditModal()}>
       <div class="modal-content">
@@ -1900,6 +2483,249 @@
         <div class="modal-footer">
           <button class="btn-action secondary" on:click={closeEditModal}>{$t('common.cancel')}</button>
           <button class="btn-action primary" on:click={handleSaveEditedProvider}>{$t('common.save')}</button>
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  {#if showPoolModal}
+    <div class="sheet-backdrop" transition:fade={{ duration: 180 }} on:click|self={() => showPoolModal = false} on:keydown={(e) => e.key === 'Escape' && (showPoolModal = false)}>
+      <div class="side-sheet" transition:fly={{ x: 460, duration: 220, opacity: 1 }}>
+        <div class="modal-header">
+          <span class="modal-title">{$t('proxy.poolModalTitle')}</span>
+          <button type="button" class="icon-close" on:click={() => showPoolModal = false} aria-label={$t('common.close')}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <div class="modal-body modal-scroll-body">
+          <div class="form-group">
+            <span class="form-label">{$t('proxy.strategyLabel')}</span>
+            <div class="custom-select-wrap">
+              <button
+                type="button"
+                class="custom-select-trigger"
+                on:click|stopPropagation={() => showStrategyMenu = !showStrategyMenu}
+              >
+                <span>
+                  {#if upstreamStrategy === 'lha'}
+                    {$t('proxy.strategyLHA')}
+                  {:else if upstreamStrategy === 'dh'}
+                    {$t('proxy.strategyDH')}
+                  {:else}
+                    {$t('proxy.strategyHA')}
+                  {/if}
+                </span>
+                <ChevronDown size={15} />
+              </button>
+              {#if showStrategyMenu}
+                <div class="custom-select-menu" role="listbox" on:click|stopPropagation>
+                  {#each [
+                    { id: 'ha', label: $t('proxy.strategyHA') },
+                    { id: 'lha', label: $t('proxy.strategyLHA') },
+                    { id: 'dh', label: $t('proxy.strategyDH') }
+                  ] as opt}
+                    <button
+                      type="button"
+                      class="custom-select-option"
+                      class:selected={upstreamStrategy === opt.id}
+                      on:click={() => selectPoolStrategy(opt.id)}
+                    >
+                      <span>{opt.label}</span>
+                      {#if upstreamStrategy === opt.id}
+                        <Check size={14} />
+                      {/if}
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          </div>
+
+          <div class="pool-mode-tabs">
+            <div class="lang-switcher lang-switcher-inline" role="group">
+              <button type="button" class="lang-btn" class:active={poolInputMode === 'line'} on:click={() => poolInputMode = 'line'}>{$t('proxy.poolModeLine')}</button>
+              <button type="button" class="lang-btn" class:active={poolInputMode === 'fields'} on:click={() => poolInputMode = 'fields'}>{$t('proxy.poolModeFields')}</button>
+            </div>
+            <button
+              type="button"
+              class="icon-circle-btn"
+              class:active={showProxyFormatHelp}
+              title={$t('proxy.formatsTip')}
+              aria-label={$t('proxy.formatsTip')}
+              on:click|stopPropagation={() => showProxyFormatHelp = !showProxyFormatHelp}
+            >
+              <HelpCircle size={15} />
+            </button>
+          </div>
+
+          {#if poolInputMode === 'line'}
+            <div class="pool-add-row">
+              <input
+                type="text"
+                bind:value={poolNewProxy}
+                placeholder={$t('proxy.poolAddPlaceholder')}
+                on:keydown={(e) => e.key === 'Enter' && addPoolProxy()}
+              />
+              <button type="button" class="btn-action primary" on:click={addPoolProxy}>{$t('proxy.addBtn')}</button>
+            </div>
+          {:else}
+            <div class="pool-fields-box">
+              <div class="pool-host-mode-row">
+                <span class="form-label">Формат адреса</span>
+                <div class="lang-switcher lang-switcher-inline" role="group">
+                  <button type="button" class="lang-btn" class:active={poolHostMode === 'v4'} on:click={() => { poolHostMode = 'v4'; poolFieldHost = formatIPv4Input(poolFieldHost, ''); }}>IPv4</button>
+                  <button type="button" class="lang-btn" class:active={poolHostMode === 'v6'} on:click={() => { poolHostMode = 'v6'; poolFieldHost = formatIPv6Input(poolFieldHost); }}>IPv6</button>
+                  <button type="button" class="lang-btn" class:active={poolHostMode === 'host'} on:click={() => poolHostMode = 'host'}>Host</button>
+                </div>
+              </div>
+              <div class="pool-fields-row1">
+                <select bind:value={poolFieldScheme} aria-label="Protocol">
+                  <option value="socks5h">SOCKS5H</option>
+                  <option value="socks5">SOCKS5</option>
+                  <option value="http">HTTP</option>
+                  <option value="https">HTTPS</option>
+                </select>
+                <input
+                  type="text"
+                  placeholder={poolHostMode === 'v4' ? '1.2.3.4' : poolHostMode === 'v6' ? '2001:db8::1' : 'proxy.example.com'}
+                  value={poolFieldHost}
+                  on:input={handlePoolHostInput}
+                  maxlength={poolHostMode === 'v4' ? 32 : 128}
+                />
+                <input
+                  type="text"
+                  inputmode="numeric"
+                  placeholder="Port"
+                  value={poolFieldPort}
+                  on:input={handlePoolPortInput}
+                  maxlength="5"
+                />
+              </div>
+              <div class="pool-fields-row2">
+                <input type="text" placeholder={$t('proxy.fieldUser')} bind:value={poolFieldUser} />
+                <input type="password" placeholder={$t('proxy.fieldPass')} bind:value={poolFieldPass} />
+                <button type="button" class="btn-action primary" on:click={addPoolProxy}>{$t('proxy.addBtn')}</button>
+              </div>
+            </div>
+          {/if}
+
+          {#if showProxyFormatHelp}
+            <div class="pool-format-help" on:click|stopPropagation role="region">
+              <div><span class="fmt-label">{$t('proxy.fmtSocks5hLabel')}</span> <code>socks5h://user:pass@host:1080</code></div>
+              <div><span class="fmt-label">{$t('proxy.fmtOtherLabel')}</span> <code>socks5://...</code>, <code>http://...</code>, <code>https://...</code></div>
+              <div><span class="fmt-label">{$t('proxy.fmtShortLabel')}</span> <code>ip:port:user:pass</code> / <code>user:pass@ip:port</code></div>
+            </div>
+          {/if}
+
+          {#if poolDraftList.length === 0}
+            <p class="muted-text">{$t('proxy.poolEmpty')}</p>
+          {:else}
+            <div class="pool-cards-list">
+              {#each poolDraftList as item, idx}
+                <div class="pool-row-card">
+                  <div class="pool-row-top">
+                    <span class="pool-idx">{idx + 1}</span>
+                    <code class="pool-addr">{item}</code>
+                    <div class="pool-actions">
+                      <button
+                        type="button"
+                        class="btn-secondary btn-sm icon-only-btn"
+                        disabled={testingPoolItem !== ''}
+                        on:click={() => testPoolProxy(item)}
+                        title={$t('proxy.testTip')}
+                      >
+                        <RefreshCw size={13} class={testingPoolItem === item ? 'rotating' : ''} />
+                      </button>
+                      <button type="button" class="btn-secondary btn-sm icon-only-btn" disabled={idx === 0} on:click={() => movePoolProxy(idx, -1)}>
+                        <ArrowUp size={13} />
+                      </button>
+                      <button type="button" class="btn-secondary btn-sm icon-only-btn" disabled={idx === poolDraftList.length - 1} on:click={() => movePoolProxy(idx, 1)}>
+                        <ArrowDown size={13} />
+                      </button>
+                      <button type="button" class="btn-secondary btn-sm icon-only-btn" on:click={() => removePoolProxy(idx)}>
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  </div>
+                  {#if proxyPoolResults[item]?.length}
+                    <div class="service-badges">
+                      {#each proxyPoolResults[item] as res}
+                        <span
+                          class="s-badge s-badge-icon"
+                          class:ok={res.is_clean}
+                          class:fail={!res.is_clean}
+                          title={formatBadgeTooltip(ALL_SERVICES.find(x => x.id === res.target)?.name || res.target, res, false, $lang)}
+                        >
+                          <span class="mini-svc-icon">{@html SERVICE_ICONS[res.target] || ''}</span>
+                          {res.is_clean ? `${res.latency_ms}ms` : shortProbeError(res.reason)}
+                        </span>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </div>
+
+        <div class="modal-footer">
+          <button class="btn-action secondary" on:click={() => showPoolModal = false}>{$t('common.cancel')}</button>
+          <button class="btn-action primary" on:click={savePoolModal}>{$t('common.save')}</button>
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  {#if showProxyEvents}
+    <div class="sheet-backdrop" transition:fade={{ duration: 180 }} on:click|self={() => showProxyEvents = false} on:keydown={(e) => e.key === 'Escape' && (showProxyEvents = false)}>
+      <div class="side-sheet" transition:fly={{ x: 460, duration: 220, opacity: 1 }}>
+        <div class="modal-header">
+          <span class="modal-title">{$t('proxy.eventsTitle')}</span>
+          <div class="modal-head-actions">
+            <button type="button" class="btn-secondary btn-sm" on:click={refreshProxyEvents}>{$t('proxy.eventsRefresh')}</button>
+            <button type="button" class="icon-close" on:click={() => showProxyEvents = false} aria-label={$t('common.close')}>
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                <line x1="18" y1="6" x2="6" y2="18"></line>
+                <line x1="6" y1="6" x2="18" y2="18"></line>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="modal-body modal-scroll-body">
+          <div class="tunnels-section">
+            <div class="tunnels-head">{$t('proxy.activeTunnelsTitle')} ({activeTunnels.length})</div>
+            {#if activeTunnels.length === 0}
+              <p class="muted-text">{$t('proxy.noActiveTunnels')}</p>
+            {:else}
+              <div class="proxy-events-list tunnels-list">
+                {#each activeTunnels as t}
+                  <div class="proxy-event-row">
+                    <span class="ev-action">{t.host}</span>
+                    <code class="ev-route">{t.route}</code>
+                    <span class="ev-detail">{t.duration_sec}s</span>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </div>
+
+          <div class="tunnels-head" style="margin-top: 12px;">{$t('proxy.eventsTitle')}</div>
+          {#if proxyEvents.length === 0}
+            <p class="muted-text">{$t('proxy.eventsEmpty')}</p>
+          {:else}
+            <div class="proxy-events-list">
+              {#each proxyEvents as ev}
+                <div class="proxy-event-row">
+                  <span class="ev-action">{ev.action}</span>
+                  {#if ev.host}<span class="ev-host">{ev.host}</span>{/if}
+                  {#if ev.route}<code class="ev-route">{ev.route}</code>{/if}
+                  {#if ev.detail}<span class="ev-detail">{ev.detail}</span>{/if}
+                </div>
+              {/each}
+            </div>
+          {/if}
         </div>
       </div>
     </div>
@@ -3420,5 +4246,914 @@
   .diag-item p {
     margin: 4px 0 0;
     color: var(--text-secondary);
+  }
+
+  .strategy-select {
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    padding: 6px 8px;
+    font-size: 12.5px;
+    outline: none;
+  }
+
+  .proxy-events-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 220px;
+    overflow-y: auto;
+    margin-top: 8px;
+  }
+
+  .proxy-event-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--border-color);
+  }
+
+  .ev-action {
+    font-weight: 600;
+    color: var(--accent-color, #60a5fa);
+  }
+
+  .ev-host {
+    color: var(--text-primary);
+  }
+
+  .ev-detail {
+    color: var(--text-secondary);
+  }
+
+  .modal-wide {
+    max-width: 580px;
+    width: 92vw;
+  }
+
+  .modal-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .pool-add-row {
+    display: flex;
+    gap: 8px;
+    margin: 10px 0 12px;
+  }
+
+  .pool-add-row input {
+    flex: 1;
+  }
+
+  .pool-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+
+  .pool-table th,
+  .pool-table td {
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border-color);
+    text-align: left;
+  }
+
+  .pool-idx {
+    width: 32px;
+    color: var(--text-secondary);
+  }
+
+  .pool-addr {
+    word-break: break-all;
+  }
+
+  .pool-actions {
+    display: flex;
+    gap: 4px;
+    justify-content: flex-end;
+  }
+
+  .proxy-right-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .proxy-summary-btn {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border-color);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    cursor: pointer;
+    text-align: left;
+    overflow: hidden;
+  }
+
+  .proxy-summary-btn:hover {
+    border-color: var(--primary);
+  }
+
+  .summary-primary {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12.5px;
+  }
+
+  .mode-switcher {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    padding: 4px;
+    border-radius: 10px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    margin-bottom: 14px;
+  }
+
+  .mode-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 8px 12px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+
+  .mode-btn.active {
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    border-color: var(--border-color);
+  }
+
+  .mode-title {
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .mode-sub {
+    font-size: 11.5px;
+    opacity: 0.75;
+  }
+
+  .modal-xl {
+    max-width: 820px;
+    width: 94vw;
+    max-height: 86vh;
+  }
+
+  .modal-scroll-body {
+    overflow-y: auto;
+    max-height: 74vh;
+  }
+
+  .side-sheet .modal-scroll-body {
+    flex: 1;
+    min-height: 0;
+    max-height: none;
+    padding: 14px 18px 20px;
+    gap: 10px;
+    overscroll-behavior: contain;
+  }
+
+  .side-sheet .servers-view {
+    height: auto;
+    overflow: visible;
+  }
+
+  .routes-filter-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .proxy-upstream {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 10px;
+  }
+
+  .proxy-right-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .proxy-summary-btn {
+    flex: 0 1 auto;
+    max-width: 340px;
+    min-width: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    cursor: pointer;
+    text-align: left;
+    overflow: hidden;
+  }
+
+  .appearance-controls,
+  .backup-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .accent-dots {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .accent-dot {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    border: 2px solid transparent;
+    cursor: pointer;
+    padding: 0;
+    transition: transform 0.12s ease;
+  }
+
+  .accent-dot:hover {
+    transform: scale(1.12);
+  }
+
+  .accent-dot.active {
+    border-color: var(--text-primary);
+  }
+
+  .tunnels-head {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    margin-bottom: 6px;
+  }
+
+  .tunnels-list {
+    max-height: 130px;
+  }
+
+  /* FlClash-inspired Material You surfaces, sliding switcher & side-sheet */
+  .status-hero,
+  .service-card,
+  .proxy-card-shell,
+  .setting-card,
+  .section-card,
+  .hosts-hint-banner {
+    border-radius: var(--radius-card, 18px);
+    border-color: var(--border-subtle);
+  }
+
+  .mode-switcher {
+    position: relative;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0;
+    padding: 4px;
+    border-radius: 999px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    margin-bottom: 14px;
+    overflow: hidden;
+  }
+
+  .mode-thumb {
+    position: absolute;
+    top: 4px;
+    left: 4px;
+    bottom: 4px;
+    width: calc(50% - 4px);
+    border-radius: 999px;
+    background: var(--primary);
+    box-shadow: 0 4px 14px var(--primary-glow);
+    transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+    pointer-events: none;
+  }
+
+  .mode-thumb.is-proxy {
+    transform: translateX(100%);
+  }
+
+  .mode-switcher .mode-btn {
+    position: relative;
+    z-index: 1;
+    border: none;
+    background: transparent;
+    border-radius: 999px;
+    padding: 8px 14px;
+  }
+
+  .mode-switcher .mode-btn.active {
+    background: transparent;
+    border-color: transparent;
+    color: #ffffff;
+  }
+
+  .icon-pill-btn {
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .proxy-icon-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .icon-circle-btn {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 600;
+    transition: all 0.15s ease;
+  }
+
+  .icon-circle-btn:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .icon-circle-btn.accent {
+    background: var(--primary);
+    color: #ffffff;
+    border-color: transparent;
+  }
+
+  .icon-circle-btn.active {
+    border-color: var(--primary);
+    color: var(--primary);
+  }
+
+  .icon-circle-btn.spin svg {
+    animation: spinPulse 0.9s linear infinite;
+  }
+
+  @keyframes spinPulse {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+  }
+
+  .grouped-list {
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-card, 18px);
+    overflow: hidden;
+  }
+
+  .grouped-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 14px 18px;
+  }
+
+  .grouped-row + .grouped-row {
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .grouped-row .setting-desc {
+    margin-bottom: 0;
+  }
+
+  .service-icon-box {
+    position: relative;
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .service-icon-box :global(svg) {
+    width: 17px;
+    height: 17px;
+    display: block;
+  }
+
+  .service-status-dot {
+    position: absolute;
+    right: -2px;
+    bottom: -2px;
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    border: 2px solid var(--bg-card);
+  }
+
+  .service-status-dot.ok {
+    background: var(--success);
+  }
+
+  .service-status-dot.err {
+    background: var(--danger);
+  }
+
+  .sheet-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.45);
+    backdrop-filter: blur(4px);
+    display: flex;
+    justify-content: flex-end;
+    z-index: 1000;
+  }
+
+  .side-sheet {
+    width: min(460px, 92vw);
+    height: 100vh;
+    background: var(--bg-card);
+    border-left: 1px solid var(--border-subtle);
+    border-radius: 20px 0 0 20px;
+    display: flex;
+    flex-direction: column;
+    box-shadow: -12px 0 32px rgba(0, 0, 0, 0.35);
+  }
+
+  .proxy-banner-stack {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+
+  .proxy-banner-top,
+  .proxy-banner-bottom {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .gateway-addr-fields {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .host-input {
+    width: 100%;
+    min-width: 0;
+    border: none;
+    background: transparent;
+    padding: 3px 0;
+    line-height: 1.45;
+    font-size: 13px;
+    text-align: left;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    box-shadow: none;
+  }
+
+  .port-input {
+    line-height: 1.45;
+    padding: 3px 0;
+  }
+
+  .host-input:focus,
+  .port-input:focus {
+    outline: none;
+    box-shadow: none;
+    border-color: transparent;
+  }
+
+  .port-field:focus-within {
+    border-color: var(--border-focus);
+    box-shadow: 0 0 0 2px var(--primary-glow);
+  }
+
+  .port-field.field-invalid {
+    border-color: var(--danger);
+  }
+
+  .ip-mode-badge {
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    color: var(--text-secondary);
+    border-radius: 6px;
+    padding: 2px 6px;
+    font-size: 10.5px;
+    font-weight: 700;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .ip-mode-badge:hover {
+    border-color: var(--primary);
+    color: var(--primary);
+  }
+
+  .pool-host-mode-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .custom-select-wrap {
+    position: relative;
+  }
+
+  .custom-select-trigger {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-size: 13px;
+    cursor: pointer;
+    transition: border-color 0.15s ease;
+  }
+
+  .custom-select-trigger:hover {
+    border-color: var(--border-focus);
+  }
+
+  .custom-select-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    right: 0;
+    z-index: 50;
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 4px;
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.35);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .custom-select-option {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 10px;
+    border: none;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 13px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .custom-select-option:hover,
+  .custom-select-option.selected {
+    background: var(--bg-surface-hover);
+  }
+
+  .custom-select-option.selected {
+    color: var(--primary);
+    font-weight: 600;
+  }
+
+  .gateway-grid .proxy-banner-top {
+    min-height: 34px;
+  }
+
+  .gateway-grid {
+    display: grid;
+    grid-template-columns: 1.35fr 1fr;
+    gap: 12px;
+  }
+
+  .gateway-grid .proxy-banner {
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-card, 18px);
+    padding: 14px 16px;
+  }
+
+  .pool-dash-trigger {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    padding: 8px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    cursor: pointer;
+    font-size: 12.5px;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+
+  .pool-dash-trigger:hover {
+    border-color: var(--primary);
+    background: var(--bg-surface-hover);
+  }
+
+  .pool-dash-value {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-secondary);
+  }
+
+  @media (max-width: 680px) {
+    .gateway-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .pool-format-help {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    padding: 10px 12px;
+    font-size: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin-bottom: 12px;
+  }
+
+  .side-sheet-wide {
+    width: min(760px, 95vw);
+  }
+
+  @keyframes slideInRight {
+    from { transform: translateX(28px); opacity: 0; }
+    to { transform: translateX(0); opacity: 1; }
+  }
+
+  .s-badge-icon {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .mini-svc-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .mini-svc-icon :global(svg) {
+    width: 12px;
+    height: 12px;
+    display: block;
+  }
+
+  .pool-cards-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .pool-row-card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 12px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .pool-row-top {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .pool-row-top .pool-addr {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .icon-only-btn {
+    padding: 4px 7px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .gateway-card-flex {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+  }
+
+  .gateway-left-col {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .field-grow {
+    flex: 1.4;
+    min-width: 110px;
+  }
+
+  .field-grow .host-input {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .field-port-grow {
+    flex: 1;
+    min-width: 90px;
+  }
+
+  .field-port-grow .port-input {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .gateway-power-circle {
+    width: 50px;
+    height: 50px;
+    border-radius: 50%;
+    border: none;
+    background: var(--primary);
+    color: #ffffff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    cursor: pointer;
+    box-shadow: 0 6px 18px var(--primary-glow);
+    transition: transform 0.15s ease, background-color 0.2s ease, box-shadow 0.2s ease;
+  }
+
+  .gateway-power-circle:hover {
+    transform: scale(1.06);
+  }
+
+  .gateway-power-circle.running {
+    background: var(--danger);
+    box-shadow: 0 6px 18px rgba(239, 68, 68, 0.28);
+  }
+
+  .pool-mode-tabs {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin: 0;
+  }
+
+  .pool-add-row {
+    display: flex;
+    gap: 8px;
+    margin: 0;
+  }
+
+  .pool-fields-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .pool-fields-row1 {
+    display: grid;
+    grid-template-columns: 102px minmax(0, 1fr) 78px;
+    gap: 8px;
+  }
+
+  .pool-fields-row2 {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+    gap: 8px;
+  }
+
+  .pool-fields-row1 input,
+  .pool-fields-row1 select,
+  .pool-fields-row2 input {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .app-footer {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 20px;
+    background-color: var(--bg-surface);
+    border-top: 1px solid var(--border);
+  }
+
+  .footer-badges {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .footer-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .live-mode-pill {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: var(--bg-app);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .btn-icon-sm {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--bg-app);
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+  }
+
+  .btn-icon-sm:hover:not(:disabled) {
+    background: var(--bg-surface-hover, var(--bg-app));
+    color: var(--text-primary);
+    border-color: var(--border-hover, var(--border));
+  }
+
+  .btn-icon-sm:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+
+  :global(.spin) {
+    animation: spin-rotate 0.9s linear infinite;
+  }
+
+  @keyframes spin-rotate {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
   }
 </style>

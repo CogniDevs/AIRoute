@@ -114,7 +114,11 @@ func (p *Prober) dialHostCtx(ctx context.Context, ip, serverName string) (net.Co
 		conn, err = p.DialAddr(dialCtx, net.JoinHostPort(serverName, "443"))
 	} else {
 		d := &net.Dialer{Timeout: p.Timeout}
-		conn, err = d.DialContext(ctx, "tcp", net.JoinHostPort(ip, "443"))
+		targetHost := ip
+		if net.ParseIP(ip) == nil && serverName != "" {
+			targetHost = serverName
+		}
+		conn, err = d.DialContext(ctx, "tcp", net.JoinHostPort(targetHost, "443"))
 	}
 	if err != nil {
 		return nil, err
@@ -269,55 +273,35 @@ func (p *Prober) ProbeIP(ip string, target domain.ServiceTarget) domain.ProbeRes
 }
 
 func (p *Prober) checkGemini(ctx context.Context, ip string) (bool, string) {
-	conn, err := p.dialHostCtx(ctx, ip, "gemini.google.com")
-	if err != nil {
-		return false, fmt.Sprintf("TCP Timeout (%v)", err)
-	}
-	defer conn.Close()
-
-	tlsConfig := &tls.Config{
-		ServerName:         "gemini.google.com",
-		InsecureSkipVerify: false,
-	}
-	tlsConn := tls.Client(conn, tlsConfig)
-	_ = tlsConn.SetDeadline(time.Now().Add(p.Timeout))
-
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		return false, "TLS Invalid (Not authentic Google cert)"
-	}
-	defer tlsConn.Close()
-
 	req := "GET /app HTTP/1.1\r\nHost: gemini.google.com\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)\r\nConnection: close\r\n\r\n"
-	if _, err := tlsConn.Write([]byte(req)); err != nil {
-		return false, "HTTP Write error"
+	resp, fail := p.tlsExchangeCtx(ctx, ip, "gemini.google.com", req, "Google", 32*1024)
+	if fail != "" {
+		return false, fail
 	}
-
-	var respBuilder strings.Builder
-	buf := make([]byte, 2048)
-	for {
-		n, err := tlsConn.Read(buf)
-		if n > 0 {
-			respBuilder.Write(buf[:n])
-			str := strings.ToLower(respBuilder.String())
-			if strings.Contains(str, "\r\n\r\n") || respBuilder.Len() >= 2048 {
-				break
-			}
-		}
-		if err != nil {
-			break
-		}
-	}
-	resp := strings.ToLower(respBuilder.String())
 
 	status := httpStatusCode(resp)
-
-	if status == 302 || status == 429 || strings.Contains(resp, "/sorry/") ||
-		strings.Contains(resp, "unusual traffic") || strings.Contains(resp, "recaptcha") ||
-		strings.Contains(resp, "cf-mitigated: challenge") {
-		return false, "Blocked by Google (Captcha / Unusual Traffic)"
-	}
 	if isProviderStub(resp) {
 		return false, "Provider Stub (Not a proxy)"
+	}
+	if isRegionBlocked(resp, status) {
+		return false, "Regional Block (Google Gemini)"
+	}
+	if isRateLimitedOrUnusual(resp, status) ||
+		strings.Contains(resp, "recaptcha") || strings.Contains(resp, "cf-mitigated: challenge") {
+		return false, "Rate Limited / Unusual Traffic (429 / Captcha)"
+	}
+	if status == 301 || status == 302 || status == 307 || status == 308 {
+		loc := extractHeader(resp, "location")
+		switch {
+		case strings.Contains(loc, "/sorry/"):
+			return false, "Rate Limited / Unusual Traffic (429 / Captcha)"
+		case strings.Contains(loc, "faq") || strings.Contains(loc, "support.google.com") ||
+			strings.Contains(loc, "unavailable") || strings.Contains(loc, "region") ||
+			strings.Contains(loc, "country") || strings.Contains(loc, "not-available"):
+			return false, "Regional Block (Google Gemini)"
+		case !strings.Contains(loc, "accounts.google.com"):
+			return false, "Rate Limited / Unusual Traffic (429 / Captcha)"
+		}
 	}
 
 	isGoogle := strings.Contains(resp, "bardchatui") ||
@@ -325,53 +309,145 @@ func (p *Prober) checkGemini(ctx context.Context, ip string) (bool, string) {
 		strings.Contains(resp, "server: esf") ||
 		strings.Contains(resp, "server: scaffolding")
 
-	if !isGoogle && status != 200 {
+	if !isGoogle && status != 200 && status != 302 {
 		return false, "Not a recognized Gemini gateway"
+	}
+
+	// Web /app often returns a generic shell or login redirect even from geo-blocked IPs;
+	// verify actual Google AI GeoIP enforcement and critical Gemini subdomains in parallel.
+	type subCheck struct {
+		ok     bool
+		reason string
+	}
+	subResults := make([]subCheck, 3)
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		ok, reason := p.checkGoogleGeoAPI(ctx, ip, "Google Gemini")
+		subResults[0] = subCheck{ok, reason}
+	}()
+	go func() {
+		defer wg.Done()
+		ok, reason := p.checkTLSGoogleHost(ctx, ip, "aistudio.google.com", "Google AI Studio", "Google Gemini")
+		subResults[1] = subCheck{ok, reason}
+	}()
+	go func() {
+		defer wg.Done()
+		ok, reason := p.checkTLSGoogleHost(ctx, ip, "geminiweb-pa.clients6.google.com", "Gemini API", "Google Gemini")
+		subResults[2] = subCheck{ok, reason}
+	}()
+	wg.Wait()
+
+	for _, r := range subResults {
+		if !r.ok {
+			return false, r.reason
+		}
 	}
 
 	return true, "Clean Gemini Gateway"
 }
 
-func (p *Prober) checkClaude(ctx context.Context, ip string) (bool, string) {
-	conn, err := p.dialHostCtx(ctx, ip, "claude.ai")
-	if err != nil {
-		return false, "TCP Timeout"
+func (p *Prober) checkTLSGoogleHost(ctx context.Context, ip, host, certLabel, serviceLabel string) (bool, string) {
+	req := "GET / HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: AIRoute/0.3\r\nConnection: close\r\n\r\n"
+	resp, fail := p.tlsExchangeCtx(ctx, ip, host, req, certLabel, 8*1024)
+	if fail != "" {
+		return false, fail
 	}
-	defer conn.Close()
-
-	tlsConn := tls.Client(conn, &tls.Config{ServerName: "claude.ai"})
-	_ = tlsConn.SetDeadline(time.Now().Add(p.Timeout))
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		return false, "TLS Invalid (Not Claude cert)"
-	}
-	defer tlsConn.Close()
-
-	req := "GET / HTTP/1.1\r\nHost: claude.ai\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n"
-	_, _ = tlsConn.Write([]byte(req))
-
-	var respBuilder strings.Builder
-	buf := make([]byte, 2048)
-	for {
-		n, err := tlsConn.Read(buf)
-		if n > 0 {
-			respBuilder.Write(buf[:n])
-			if strings.Contains(respBuilder.String(), "\r\n\r\n") || respBuilder.Len() >= 2048 {
-				break
-			}
-		}
-		if err != nil {
-			break
-		}
-	}
-	resp := strings.ToLower(respBuilder.String())
-
+	status := httpStatusCode(resp)
 	if isProviderStub(resp) {
 		return false, "Provider Stub (Not a proxy)"
 	}
-	if strings.Contains(resp, "app-unavailable-in-region") || strings.Contains(resp, "not available in your country") {
+	if isRegionBlocked(resp, status) {
+		return false, fmt.Sprintf("Regional Block (%s)", serviceLabel)
+	}
+	if isRateLimitedOrUnusual(resp, status) {
+		return false, "Rate Limited / Unusual Traffic (429 / Captcha)"
+	}
+	if status == 0 {
+		return false, "Malformed HTTP response"
+	}
+	return true, ""
+}
+
+func (p *Prober) checkGoogleGeoAPI(ctx context.Context, ip, serviceLabel string) (bool, string) {
+	const host = "generativelanguage.googleapis.com"
+	req := "GET /v1beta/models?key=AIzaSyInvalidKeyCheck000000000000000000 HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: AIRoute/0.3\r\nConnection: close\r\n\r\n"
+	resp, fail := p.tlsExchangeCtx(ctx, ip, host, req, "Google AI API", 8*1024)
+	if fail != "" {
+		return false, fail
+	}
+	status := httpStatusCode(resp)
+	if isProviderStub(resp) {
+		return false, "Provider Stub (Not a proxy)"
+	}
+	if isRegionBlocked(resp, status) {
+		return false, fmt.Sprintf("Regional Block (%s)", serviceLabel)
+	}
+	if isRateLimitedOrUnusual(resp, status) {
+		return false, "Rate Limited / Unusual Traffic (429 / Captcha)"
+	}
+
+	// In direct/system or full-proxy mode (not Smart Hosts IP), Google API returns
+	// 400/401 before GeoIP enforcement; verify egress country via Cloudflare trace.
+	if p.DialAddr != nil || net.ParseIP(ip) == nil {
+		if loc := p.checkCloudflareTraceLoc(ctx, ip); isGoogleBlockedCountry(loc) {
+			return false, fmt.Sprintf("Regional Block (%s, %s)", serviceLabel, strings.ToUpper(loc))
+		}
+	}
+	return true, ""
+}
+
+func (p *Prober) checkCloudflareTraceLoc(ctx context.Context, ip string) string {
+	traceCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	const host = "www.cloudflare.com"
+	req := "GET /cdn-cgi/trace HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: AIRoute/0.3\r\nConnection: close\r\n\r\n"
+	resp, fail := p.tlsExchangeCtx(traceCtx, ip, host, req, "Cloudflare", 4*1024)
+	if fail != "" {
+		return ""
+	}
+	return parseCloudflareTraceLoc(resp)
+}
+
+func parseCloudflareTraceLoc(resp string) string {
+	_, body := splitHTTP(resp)
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "loc=") {
+			return strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "loc=")))
+		}
+	}
+	return ""
+}
+
+func isGoogleBlockedCountry(loc string) bool {
+	switch strings.ToLower(strings.TrimSpace(loc)) {
+	case "ru", "by", "cn", "hk", "mo", "ir", "kp", "sy", "cu":
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *Prober) checkClaude(ctx context.Context, ip string) (bool, string) {
+	req := "GET / HTTP/1.1\r\nHost: claude.ai\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n"
+	resp, fail := p.tlsExchangeCtx(ctx, ip, "claude.ai", req, "Claude", 8*1024)
+	if fail != "" {
+		return false, fail
+	}
+
+	status := httpStatusCode(resp)
+	if isProviderStub(resp) {
+		return false, "Provider Stub (Not a proxy)"
+	}
+	if isRegionBlocked(resp, status) {
 		return false, "Regional Block (Anthropic)"
 	}
-	if isCloudflareChallenge(resp) || httpStatusCode(resp) == 403 {
+	if isRateLimitedOrUnusual(resp, status) {
+		return false, "Rate Limited / Unusual Traffic (429)"
+	}
+	if isCloudflareChallenge(resp) || status == 403 {
 		return false, "Cloudflare Captcha Challenge (Blocked)"
 	}
 	if strings.Contains(resp, "server: cloudflare") || strings.Contains(resp, "cf-ray") {
@@ -382,45 +458,23 @@ func (p *Prober) checkClaude(ctx context.Context, ip string) (bool, string) {
 }
 
 func (p *Prober) checkChatGPT(ctx context.Context, ip string) (bool, string) {
-	conn, err := p.dialHostCtx(ctx, ip, "chatgpt.com")
-	if err != nil {
-		return false, "TCP Timeout"
-	}
-	defer conn.Close()
-
-	tlsConn := tls.Client(conn, &tls.Config{ServerName: "chatgpt.com"})
-	_ = tlsConn.SetDeadline(time.Now().Add(p.Timeout))
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		return false, "TLS Invalid (Not ChatGPT cert)"
-	}
-	defer tlsConn.Close()
-
 	req := "GET / HTTP/1.1\r\nHost: chatgpt.com\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n"
-	_, _ = tlsConn.Write([]byte(req))
-
-	var respBuilder strings.Builder
-	buf := make([]byte, 2048)
-	for {
-		n, err := tlsConn.Read(buf)
-		if n > 0 {
-			respBuilder.Write(buf[:n])
-			if strings.Contains(respBuilder.String(), "\r\n\r\n") || respBuilder.Len() >= 2048 {
-				break
-			}
-		}
-		if err != nil {
-			break
-		}
+	resp, fail := p.tlsExchangeCtx(ctx, ip, "chatgpt.com", req, "ChatGPT", 8*1024)
+	if fail != "" {
+		return false, fail
 	}
-	resp := strings.ToLower(respBuilder.String())
 
+	status := httpStatusCode(resp)
 	if isProviderStub(resp) {
 		return false, "Provider Stub (Not a proxy)"
 	}
-	if strings.Contains(resp, "unable to load site") || strings.Contains(resp, "vpn") || strings.Contains(resp, "not available in your country") {
+	if isRegionBlocked(resp, status) || strings.Contains(resp, "unable to load site") || strings.Contains(resp, "vpn") {
 		return false, "OpenAI Region/VPN Block"
 	}
-	if isCloudflareChallenge(resp) || httpStatusCode(resp) == 403 {
+	if isRateLimitedOrUnusual(resp, status) {
+		return false, "Rate Limited / Unusual Traffic (429)"
+	}
+	if isCloudflareChallenge(resp) || status == 403 {
 		return false, "Cloudflare Captcha Challenge (Blocked)"
 	}
 	if strings.Contains(resp, "chatgpt") || strings.Contains(resp, "oai-did") || strings.Contains(resp, "cf-ray") || strings.Contains(resp, "server: cloudflare") {
@@ -431,87 +485,95 @@ func (p *Prober) checkChatGPT(ctx context.Context, ip string) (bool, string) {
 }
 
 func (p *Prober) checkAntigravity(ctx context.Context, ip string) (bool, string) {
-	conn, err := p.dialHostCtx(ctx, ip, "daily-cloudcode-pa.googleapis.com")
-	if err != nil {
-		return false, "TCP Timeout"
+	type subCheck struct {
+		ok     bool
+		reason string
 	}
-	defer conn.Close()
-
-	tlsConn := tls.Client(conn, &tls.Config{ServerName: "daily-cloudcode-pa.googleapis.com"})
-	_ = tlsConn.SetDeadline(time.Now().Add(p.Timeout))
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		return false, "TLS Invalid (Not Google CloudCode cert)"
+	extraHosts := []string{
+		"antigravity-pa.googleapis.com",
+		"antigravity.googleapis.com",
+		"cloudaicompanion.googleapis.com",
+		"aiplatform.googleapis.com",
 	}
-	defer tlsConn.Close()
+	results := make([]subCheck, 3+len(extraHosts))
+	var wg sync.WaitGroup
 
-	req := "POST /v1internal:loadCodeAssist HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com\r\nContent-Type: application/json\r\nContent-Length: 2\r\nUser-Agent: Antigravity\r\nConnection: close\r\n\r\n{}"
-	_, _ = tlsConn.Write([]byte(req))
-
-	var respBuilder strings.Builder
-	buf := make([]byte, 2048)
-	for {
-		n, err := tlsConn.Read(buf)
-		if n > 0 {
-			respBuilder.Write(buf[:n])
-			str := strings.ToLower(respBuilder.String())
-			if strings.Contains(str, "401") || strings.Contains(str, "403") || respBuilder.Len() >= 2048 {
-				break
-			}
+	checkCloudCode := func(idx int, host string) {
+		defer wg.Done()
+		req := "POST /v1internal:loadCodeAssist HTTP/1.1\r\nHost: " + host + "\r\nContent-Type: application/json\r\nContent-Length: 2\r\nUser-Agent: Antigravity\r\nConnection: close\r\n\r\n{}"
+		resp, fail := p.tlsExchangeCtx(ctx, ip, host, req, "Google CloudCode", 8*1024)
+		if fail != "" {
+			results[idx] = subCheck{false, fail}
+			return
 		}
-		if err != nil {
-			break
+		status := httpStatusCode(resp)
+		if isProviderStub(resp) {
+			results[idx] = subCheck{false, "Provider Stub (Not a proxy)"}
+			return
+		}
+		if isRegionBlocked(resp, status) {
+			results[idx] = subCheck{false, "Regional Block (Google CloudCode)"}
+			return
+		}
+		if isRateLimitedOrUnusual(resp, status) {
+			results[idx] = subCheck{false, "Rate Limited / Unusual Traffic (429)"}
+			return
+		}
+		if (status == 401 || status == 403) &&
+			(strings.Contains(resp, "cloudcode") || strings.Contains(resp, "google") || strings.Contains(resp, "unauthenticated") || strings.Contains(resp, "loadcodeassist")) {
+			results[idx] = subCheck{true, ""}
+			return
+		}
+		results[idx] = subCheck{false, "CloudCode endpoint rejected or filtered"}
+	}
+
+	wg.Add(3 + len(extraHosts))
+	go checkCloudCode(0, "daily-cloudcode-pa.googleapis.com")
+	go checkCloudCode(1, "cloudcode-pa.googleapis.com")
+	go func() {
+		defer wg.Done()
+		ok, reason := p.checkGoogleGeoAPI(ctx, ip, "Google Antigravity")
+		results[2] = subCheck{ok, reason}
+	}()
+	for i, h := range extraHosts {
+		go func(idx int, host string) {
+			defer wg.Done()
+			ok, reason := p.checkTLSGoogleHost(ctx, ip, host, "Google Antigravity", "Google Antigravity")
+			results[idx] = subCheck{ok, reason}
+		}(3+i, h)
+	}
+	wg.Wait()
+
+	// Surface GeoIP / rate-limit / stub blocks before generic endpoint errors.
+	if !results[2].ok {
+		return false, results[2].reason
+	}
+	for i := 0; i < len(results); i++ {
+		if i != 2 && !results[i].ok {
+			return false, results[i].reason
 		}
 	}
-	resp := strings.ToLower(respBuilder.String())
-
-	if (strings.Contains(resp, "401") || strings.Contains(resp, "403")) &&
-		(strings.Contains(resp, "cloudcode") || strings.Contains(resp, "google") || strings.Contains(resp, "unauthenticated") || strings.Contains(resp, "loadcodeassist")) {
-		return true, "Clean Antigravity CloudCode Gateway"
-	}
-
-	return false, "CloudCode endpoint rejected or filtered"
+	return true, "Clean Antigravity CloudCode Gateway"
 }
 
 func (p *Prober) checkCursor(ctx context.Context, ip string) (bool, string) {
-	conn, err := p.dialHostCtx(ctx, ip, "cursor.com")
-	if err != nil {
-		return false, "TCP Timeout"
-	}
-	defer conn.Close()
-
-	tlsConn := tls.Client(conn, &tls.Config{ServerName: "cursor.com"})
-	_ = tlsConn.SetDeadline(time.Now().Add(p.Timeout))
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		return false, "TLS Invalid (Not Cursor cert)"
-	}
-	defer tlsConn.Close()
-
 	req := "GET / HTTP/1.1\r\nHost: cursor.com\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n"
-	_, _ = tlsConn.Write([]byte(req))
-
-	var respBuilder strings.Builder
-	buf := make([]byte, 2048)
-	for {
-		n, err := tlsConn.Read(buf)
-		if n > 0 {
-			respBuilder.Write(buf[:n])
-			if strings.Contains(respBuilder.String(), "\r\n\r\n") || respBuilder.Len() >= 2048 {
-				break
-			}
-		}
-		if err != nil {
-			break
-		}
+	resp, fail := p.tlsExchangeCtx(ctx, ip, "cursor.com", req, "Cursor", 8*1024)
+	if fail != "" {
+		return false, fail
 	}
-	resp := strings.ToLower(respBuilder.String())
 
+	status := httpStatusCode(resp)
 	if isProviderStub(resp) {
 		return false, "Provider Stub (Not a proxy)"
 	}
-	if strings.Contains(resp, "not available in your region") || strings.Contains(resp, "app-unavailable-in-region") {
+	if isRegionBlocked(resp, status) {
 		return false, "Regional Block (Cursor)"
 	}
-	if isCloudflareChallenge(resp) || httpStatusCode(resp) == 403 {
+	if isRateLimitedOrUnusual(resp, status) {
+		return false, "Rate Limited / Unusual Traffic (429)"
+	}
+	if isCloudflareChallenge(resp) || status == 403 {
 		return false, "Cloudflare Captcha Challenge (Blocked)"
 	}
 	if strings.Contains(resp, "server: cloudflare") || strings.Contains(resp, "cf-ray") || strings.Contains(resp, "cursor") {
@@ -528,7 +590,40 @@ func (p *Prober) checkCopilot(ctx context.Context, ip string) (bool, string) {
 	if fail != "" {
 		return false, fail
 	}
-	return classifyCopilot(resp)
+	if ok, reason := classifyCopilot(resp); !ok {
+		return false, reason
+	}
+
+	// /_ping is a healthcheck that does not enforce geo-restrictions; verify /chat/completions.
+	apiReq := "POST /chat/completions HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: GitHubCopilotChat/0.22.0\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+	apiResp, apiFail := p.tlsExchangeCtx(ctx, ip, host, apiReq, "GitHub Copilot", 8*1024)
+	if apiFail != "" {
+		return false, apiFail
+	}
+	return classifyCopilotCompletions(apiResp)
+}
+
+func classifyCopilotCompletions(resp string) (bool, string) {
+	status := httpStatusCode(resp)
+	if status == 0 {
+		return false, "Malformed HTTP response"
+	}
+	if isProviderStub(resp) {
+		return false, "Provider Stub (Not a proxy)"
+	}
+	if isRegionBlocked(resp, status) {
+		return false, "Regional Block (GitHub Copilot)"
+	}
+	if isCloudflareChallenge(resp) || status == 429 {
+		return false, "Rate-limited / Challenge (Blocked)"
+	}
+	if status == 403 {
+		return false, "Regional Block / Access Denied (GitHub 403)"
+	}
+	if status == 401 || status == 400 || (status >= 200 && status < 400) {
+		return true, "Clean GitHub Copilot Gateway"
+	}
+	return false, fmt.Sprintf("GitHub Copilot upstream error (HTTP %d)", status)
 }
 
 func classifyCopilot(resp string) (bool, string) {
@@ -600,11 +695,45 @@ func classifyWindsurf(resp string) (bool, string) {
 func (p *Prober) checkGrok(ctx context.Context, ip string) (bool, string) {
 	const host = "grok.com"
 	req := "GET / HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36\r\nAccept: text/html\r\nConnection: close\r\n\r\n"
-	resp, fail := p.tlsExchangeCtx(ctx, ip, host, req, "Grok", 16*1024)
+	resp, fail := p.tlsExchangeCtx(ctx, ip, host, req, "Grok", 32*1024)
 	if fail != "" {
 		return false, fail
 	}
-	return classifyGrok(resp)
+	if ok, reason := classifyGrok(resp); !ok {
+		return false, reason
+	}
+
+	// grok.com / can serve a static SPA shell; verify GeoIP on api.x.ai as well.
+	const apiHost = "api.x.ai"
+	apiReq := "GET /v1/models HTTP/1.1\r\nHost: " + apiHost + "\r\nUser-Agent: AIRoute/0.3\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+	apiResp, apiFail := p.tlsExchangeCtx(ctx, ip, apiHost, apiReq, "xAI API", 8*1024)
+	if apiFail != "" {
+		return false, apiFail
+	}
+	return classifyXAIAPI(apiResp)
+}
+
+func classifyXAIAPI(resp string) (bool, string) {
+	status := httpStatusCode(resp)
+	if status == 0 {
+		return false, "Malformed HTTP response"
+	}
+	if isProviderStub(resp) {
+		return false, "Provider Stub (Not a proxy)"
+	}
+	if isRegionBlocked(resp, status) {
+		return false, "Regional Block (xAI)"
+	}
+	if isCloudflareChallenge(resp) || status == 429 {
+		return false, "Cloudflare Captcha Challenge (Blocked)"
+	}
+	if status == 403 {
+		return false, "Regional Block / Access Denied (xAI 403)"
+	}
+	if status == 401 || status == 400 || (status >= 200 && status < 400) {
+		return true, "Clean Grok Gateway"
+	}
+	return false, "Non-Grok Gateway"
 }
 
 func classifyGrok(resp string) (bool, string) {
@@ -702,6 +831,19 @@ func splitHTTP(resp string) (head, body string) {
 	return resp, ""
 }
 
+// extractHeader returns the lowercased value of the named HTTP header from a
+// lowercased raw HTTP response, or "" when absent.
+func extractHeader(resp, name string) string {
+	head, _ := splitHTTP(resp)
+	prefix := strings.ToLower(name) + ":"
+	for _, line := range strings.Split(head, "\r\n") {
+		if strings.HasPrefix(line, prefix) {
+			return strings.TrimSpace(strings.TrimPrefix(line, prefix))
+		}
+	}
+	return ""
+}
+
 // isProviderStub detects Smart DNS providers that answer with their own stub
 // instead of forwarding to the real origin (e.g. comss "direct" placeholder).
 // Matches the body only, so headers such as "Location: .../redirect" do not trigger it.
@@ -738,12 +880,46 @@ func isRegionBlocked(resp string, status int) bool {
 	markers := []string{
 		"not available in your region",
 		"not available in your country",
+		"not available in your",
 		"unavailable in your region",
+		"unavailable in your",
+		"not supported in your",
+		"service is unavailable in",
 		"app-unavailable-in-region",
 		"unsupported_country",
 		"unsupported country",
 		"region is not supported",
 		"country is not supported",
+		"user location is not supported",
+		"location is not supported",
+		"unsupported_location",
+		"gemini isn't available",
+		"gemini is not available",
+		"blocked in your country",
+		"blocked in your region",
+		"restricted in your",
+		"access from your location is",
+		"not eligible",
+	}
+	for _, m := range markers {
+		if strings.Contains(resp, m) {
+			return true
+		}
+	}
+	return false
+}
+
+func isRateLimitedOrUnusual(resp string, status int) bool {
+	if status == 429 {
+		return true
+	}
+	markers := []string{
+		"resource_exhausted",
+		"too many requests",
+		"rate limit",
+		"/sorry/",
+		"unusual traffic",
+		"suspicious activity",
 	}
 	for _, m := range markers {
 		if strings.Contains(resp, m) {

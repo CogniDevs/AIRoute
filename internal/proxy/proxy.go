@@ -42,9 +42,19 @@ type Server struct {
 	activeTunnels map[uint64]activeTunnel
 }
 
+// ActiveTunnelInfo describes a currently open CONNECT tunnel.
+type ActiveTunnelInfo struct {
+	ID          uint64 `json:"id"`
+	Host        string `json:"host"`
+	Route       string `json:"route"`
+	DurationSec int64  `json:"duration_sec"`
+}
+
 type activeTunnel struct {
-	routeKey string
-	closeFn  func()
+	host      string
+	routeKey  string
+	startedAt time.Time
+	closeFn   func()
 }
 
 // NewServer creates a new local proxy server instance.
@@ -176,6 +186,14 @@ func (s *Server) SetUpstreamStrategy(strategy string) error {
 // GetUpstreamStrategy returns the active upstream pool selection strategy.
 func (s *Server) GetUpstreamStrategy() string {
 	return string(s.upstreamPool.Strategy())
+}
+
+// GetUpstreamProxies returns all normalized upstream proxies currently in the pool.
+func (s *Server) GetUpstreamProxies() []string {
+	if s.upstreamPool == nil {
+		return []string{}
+	}
+	return s.upstreamPool.URLs()
 }
 
 // GetEvents returns up to limit most recent routing/failover events.
@@ -654,7 +672,7 @@ func BuildPACScript(proxyAddr string, domains []string) string {
 	return b.String()
 }
 
-func (s *Server) trackTunnel(routeKey string, closeFn func()) uint64 {
+func (s *Server) trackTunnel(host, routeKey string, closeFn func()) uint64 {
 	s.tunnelsMu.Lock()
 	defer s.tunnelsMu.Unlock()
 	if s.activeTunnels == nil {
@@ -662,8 +680,34 @@ func (s *Server) trackTunnel(routeKey string, closeFn func()) uint64 {
 	}
 	s.nextTunnelID++
 	id := s.nextTunnelID
-	s.activeTunnels[id] = activeTunnel{routeKey: routeKey, closeFn: closeFn}
+	s.activeTunnels[id] = activeTunnel{
+		host:      host,
+		routeKey:  routeKey,
+		startedAt: time.Now(),
+		closeFn:   closeFn,
+	}
 	return id
+}
+
+// GetActiveTunnels returns a snapshot of currently open CONNECT tunnels.
+func (s *Server) GetActiveTunnels() []ActiveTunnelInfo {
+	s.tunnelsMu.Lock()
+	defer s.tunnelsMu.Unlock()
+	now := time.Now()
+	out := make([]ActiveTunnelInfo, 0, len(s.activeTunnels))
+	for id, t := range s.activeTunnels {
+		route := t.routeKey
+		if strings.HasPrefix(route, "upstream:") {
+			route = "upstream:" + RedactProxyURL(strings.TrimPrefix(route, "upstream:"))
+		}
+		out = append(out, ActiveTunnelInfo{
+			ID:          id,
+			Host:        t.host,
+			Route:       route,
+			DurationSec: int64(now.Sub(t.startedAt).Seconds()),
+		})
+	}
+	return out
 }
 
 func (s *Server) untrackTunnel(id uint64) {
@@ -742,7 +786,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 			_ = targetConn.Close()
 		})
 	}
-	tunnelID := s.trackTunnel(routeKey, closeBoth)
+	tunnelID := s.trackTunnel(host, routeKey, closeBoth)
 
 	// Bidirectional tunnel with half-close support so client disconnects do not drop in-flight server data.
 	relayTunnel(clientConn, targetConn, closeBoth, func() {

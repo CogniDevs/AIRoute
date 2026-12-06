@@ -147,3 +147,57 @@ func TestProbeProxyTargetsCtx_MeasuresDialLatency(t *testing.T) {
 		t.Errorf("expected LatencyMs to reflect ~25ms dial latency rather than 150ms+ TLS stall, got %dms", results[0].LatencyMs)
 	}
 }
+
+func TestRegionBlockAndRateLimitDetection(t *testing.T) {
+	if !isRegionBlocked("http/1.1 403 forbidden\r\n\r\n{\"reason\": \"unsupported_location\"}", 403) {
+		t.Fatal("expected unsupported_location to trigger region block")
+	}
+	if !isRegionBlocked("http/1.1 400 bad request\r\n\r\nuser location is not supported for the api use", 400) {
+		t.Fatal("expected user location is not supported to trigger region block")
+	}
+	if isRegionBlocked("http/1.1 200 ok\r\n\r\nok", 200) {
+		t.Fatal("did not expect 200 ok to trigger region block")
+	}
+
+	if !isRateLimitedOrUnusual("http/1.1 429 too many requests\r\n\r\n", 429) {
+		t.Fatal("expected HTTP 429 to trigger rate limit detection")
+	}
+	if !isRateLimitedOrUnusual("http/1.1 200 ok\r\n\r\nunusual traffic from your computer network", 200) {
+		t.Fatal("expected unusual traffic body to trigger rate limit detection")
+	}
+	if !isRegionBlocked("http/1.1 200 ok\r\n\r\ngemini isn't available in your country", 200) {
+		t.Fatal("expected gemini isn't available to trigger region block")
+	}
+	if got := extractHeader("http/1.1 302 found\r\nlocation: https://gemini.google.com/faq\r\n\r\n", "location"); got != "https://gemini.google.com/faq" {
+		t.Fatalf("unexpected location header: %q", got)
+	}
+}
+
+func TestClassifyCopilotCompletionsAndXAIAPI(t *testing.T) {
+	if ok, _ := classifyCopilotCompletions("http/1.1 401 unauthorized\r\n\r\nunauthorized"); !ok {
+		t.Fatal("expected 401 unauthorized on copilot completions to pass geo check")
+	}
+	if ok, reason := classifyCopilotCompletions("http/1.1 403 forbidden\r\n\r\naccess denied"); ok || reason == "" {
+		t.Fatal("expected 403 on copilot completions to fail")
+	}
+	if ok, _ := classifyXAIAPI("http/1.1 401 unauthorized\r\n\r\n{\"error\":\"missing auth\"}"); !ok {
+		t.Fatal("expected 401 unauthorized on api.x.ai to pass geo check")
+	}
+	if ok, reason := classifyXAIAPI("http/1.1 403 forbidden\r\n\r\nnot available in your region"); ok || reason == "" {
+		t.Fatal("expected 403 region block on api.x.ai to fail")
+	}
+}
+
+func TestCloudflareTraceLocParsing(t *testing.T) {
+	raw := "http/1.1 200 ok\r\ncontent-type: text/plain\r\n\r\nfl=123f45\nip=1.2.3.4\nloc=ru\ntls=tlsv1.3\n"
+	loc := parseCloudflareTraceLoc(raw)
+	if loc != "ru" {
+		t.Fatalf("expected loc=ru, got %q", loc)
+	}
+	if !isGoogleBlockedCountry(loc) {
+		t.Fatal("expected ru to be marked as Google-blocked country")
+	}
+	if isGoogleBlockedCountry("de") {
+		t.Fatal("did not expect de to be marked as Google-blocked country")
+	}
+}

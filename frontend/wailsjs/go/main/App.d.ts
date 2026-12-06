@@ -4,6 +4,7 @@ import {domain} from '../models';
 import {diagnostics} from '../models';
 import {apps} from '../models';
 import {main} from '../models';
+import {proxy} from '../models';
 
 export function AddCustomProvider(arg1:domain.Provider):Promise<void>;
 
@@ -15,6 +16,8 @@ export function CancelProbe():Promise<void>;
 
 export function CheckConflicts():Promise<diagnostics.ConflictReport>;
 
+export function CheckCurrentStatus(arg1:Array<domain.ServiceTarget>):Promise<Array<domain.ProbeResult>>;
+
 export function ClearRoutes():Promise<domain.RouteState>;
 
 export function ConfigureAIAppProxy(arg1:apps.AppID,arg2:boolean):Promise<Array<apps.AppStatus>>;
@@ -23,15 +26,33 @@ export function ConfigureSystemWideProxy(arg1:boolean,arg2:number):Promise<apps.
 
 export function DiagnoseRoutes():Promise<Array<main.RouteDiagnostic>>;
 
+export function ExportConfigJSON():Promise<string>;
+
+export function GetActiveTunnels():Promise<Array<proxy.ActiveTunnelInfo>>;
+
 export function GetAutostart():Promise<boolean>;
+
+export function GetGatewayHost():Promise<string>;
+
+export function GetGeminiAPIKey():Promise<string>;
 
 export function GetHostsPath():Promise<string>;
 
+export function GetLocalProxyPort():Promise<number>;
+
 export function GetProviders():Promise<Array<domain.Provider>>;
+
+export function GetProxyEvents(arg1:number):Promise<Array<proxy.ProxyEvent>>;
 
 export function GetStatus():Promise<domain.RouteState>;
 
 export function GetSystemProxyStatus():Promise<apps.SystemProxyStatus>;
+
+export function GetUpstreamProxies():Promise<Array<string>>;
+
+export function GetUpstreamStrategy():Promise<string>;
+
+export function ImportConfigJSON(arg1:string):Promise<domain.RouteState>;
 
 export function LaunchAIApp(arg1:apps.AppID):Promise<Array<apps.AppStatus>>;
 
@@ -45,7 +66,17 @@ export function ResetDefaultProviders():Promise<void>;
 
 export function SetAutostart(arg1:boolean):Promise<void>;
 
+export function SetGatewayHost(arg1:string):Promise<void>;
+
+export function SetGeminiAPIKey(arg1:string):Promise<void>;
+
+export function SetLocalProxyPort(arg1:number):Promise<void>;
+
+export function SetUpstreamProxies(arg1:Array<string>):Promise<domain.RouteState>;
+
 export function SetUpstreamProxy(arg1:string):Promise<domain.RouteState>;
+
+export function SetUpstreamStrategy(arg1:string):Promise<void>;
 
 export function ShowWindow():Promise<void>;
 
