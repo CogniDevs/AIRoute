@@ -21,6 +21,9 @@ Multi-service Smart Hosts patcher and fail-closed local proxy gateway (`127.0.0.
 ## Engineering Rules
 - **Fail-closed proxy**: Never fall back to direct connections when Proxy Shield upstream fails.
 - **Credential redaction**: Never log or persist raw upstream proxy credentials in diagnostics or UI state.
+- **No script hosts**: Shipped code (`internal/autostart/`, `internal/apps/`, NSIS) must not invoke script hosts (`powershell.exe`, `cmd.exe /c`, `sh -c`, `wscript`) — use native OS APIs or direct `exec.Command` argv calls.
+- **Guards say why & test rigor**: Document the OS quirk or regression behind every network/lock guard (`FakeIP`, `LockFileEx`, DPI stubs); verify bug-fix tests fail with the fix reverted.
+- **UI tokens & a11y**: Avoid hardcoded pixel/color literals in `frontend/` outside theme tokens; ensure `Esc` closes popovers/modals and restores focus.
 - **Commit discipline**: English Conventional Commits (`feat(scope): ...`, `fix(scope): ...`, `docs(scope): ...`). Zero emojis in commits, code, and docs.
 
 ## Tooling & MCP
